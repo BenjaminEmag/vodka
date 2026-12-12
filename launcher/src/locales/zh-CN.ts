@@ -1346,5 +1346,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "导入到“开始游戏”页选中的存档配置（{0}）",
   "Import into {0}": "导入到 {0}",
   "Import as new profile": "作为新配置导入",
-  "Pick {0} on the Play screen to play it.": "在“开始游戏”界面选择 {0} 即可游玩。"
+  "Pick {0} on the Play screen to play it.": "在“开始游戏”界面选择 {0} 即可游玩。",
+  "Off for this save profile": "此存档配置中已关闭"
 } satisfies Record<string, string>

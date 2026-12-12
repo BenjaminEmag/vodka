@@ -1145,5 +1145,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "إلى ملف تعريف الحفظ المختار في شاشة اللعب ({0})",
   "Import into {0}": "استيراد إلى {0}",
   "Import as new profile": "استيراد كملف تعريف جديد",
-  "Pick {0} on the Play screen to play it.": "اختر {0} في شاشة اللعب للعب به."
+  "Pick {0} on the Play screen to play it.": "اختر {0} في شاشة اللعب للعب به.",
+  "Off for this save profile": "معطّل في ملف تعريف الحفظ هذا"
 } satisfies Record<string, string>

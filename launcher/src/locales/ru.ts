@@ -1405,5 +1405,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "В профиль сохранений, выбранный на экране «Играть» ({0})",
   "Import into {0}": "Импорт в {0}",
   "Import as new profile": "Импортировать как новый профиль",
-  "Pick {0} on the Play screen to play it.": "Выберите {0} на экране «Играть», чтобы играть с ним."
+  "Pick {0} on the Play screen to play it.": "Выберите {0} на экране «Играть», чтобы играть с ним.",
+  "Off for this save profile": "Отключено в этом профиле сохранений"
 } satisfies Record<string, string>

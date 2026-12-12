@@ -1145,5 +1145,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "Nel profilo di salvataggio scelto nella schermata Gioca ({0})",
   "Import into {0}": "Importa in {0}",
   "Import as new profile": "Importa come nuovo profilo",
-  "Pick {0} on the Play screen to play it.": "Scegli {0} nella schermata Gioca per giocarci."
+  "Pick {0} on the Play screen to play it.": "Scegli {0} nella schermata Gioca per giocarci.",
+  "Off for this save profile": "Disattivato in questo profilo di salvataggio"
 } satisfies Record<string, string>

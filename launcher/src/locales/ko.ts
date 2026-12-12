@@ -1361,5 +1361,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "플레이 화면에서 고른 저장 프로필로 ({0})",
   "Import into {0}": "{0}(으)로 가져오기",
   "Import as new profile": "새 프로필로 가져오기",
-  "Pick {0} on the Play screen to play it.": "플레이 화면에서 {0}을(를) 선택하면 플레이할 수 있습니다."
+  "Pick {0} on the Play screen to play it.": "플레이 화면에서 {0}을(를) 선택하면 플레이할 수 있습니다.",
+  "Off for this save profile": "이 저장 프로필에서 꺼짐"
 } satisfies Record<string, string>

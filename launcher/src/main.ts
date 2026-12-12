@@ -302,9 +302,13 @@ async function refreshMods(): Promise<void> {
   const id = ++modsRequest
   const root = config.paths.larpExe
   const extra = config.paths.modsDir
+  // The save profile's own mods folder is listed first.
+  const data = config.paths.dataDir
+  const profile = config.launch.saveProfile ?? ''
   try {
     const next = await invoke<ModList>('list_mods', { config })
-    if (id !== modsRequest || root !== config.paths.larpExe || extra !== config.paths.modsDir) return
+    if (id !== modsRequest || root !== config.paths.larpExe || extra !== config.paths.modsDir ||
+      data !== config.paths.dataDir || profile !== (config.launch.saveProfile ?? '')) return
     mods = next
     if (tab === 'Mods') renderPane()
   } catch (error) {

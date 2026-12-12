@@ -1145,5 +1145,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "Oyna ekranında seçilen kayıt profiline ({0})",
   "Import into {0}": "{0} profiline aktar",
   "Import as new profile": "Yeni profil olarak içe aktar",
-  "Pick {0} on the Play screen to play it.": "Oynamak için Oyna ekranında {0} profilini seç."
+  "Pick {0} on the Play screen to play it.": "Oynamak için Oyna ekranında {0} profilini seç.",
+  "Off for this save profile": "Bu kayıt profilinde kapalı"
 } satisfies Record<string, string>

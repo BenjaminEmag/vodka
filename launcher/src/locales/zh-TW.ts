@@ -1390,5 +1390,6 @@ export default {
   "Into the save profile picked on the Play screen ({0})": "匯入到「開始遊戲」頁選取的存檔設定檔（{0}）",
   "Import into {0}": "匯入到 {0}",
   "Import as new profile": "作為新設定檔匯入",
-  "Pick {0} on the Play screen to play it.": "在「啟動遊戲」畫面選擇 {0} 即可遊玩。"
+  "Pick {0} on the Play screen to play it.": "在「啟動遊戲」畫面選擇 {0} 即可遊玩。",
+  "Off for this save profile": "此存檔設定檔中已關閉"
 } satisfies Record<string, string>
