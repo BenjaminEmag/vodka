@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
-use crate::pcsetup::{TITLE, story_slots};
+use crate::save_import::{TITLE, story_slots};
 
 pub use larp_profile::MAX_NAME;
 
@@ -466,10 +466,15 @@ mod tests {
 
     const PNG_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
-    fn slot(saves: &Path, file: &str) {
-        let dir = saves.join("user").join("container");
+    /// One complete story save named `name`, in the game's versioned layout
+    /// (as `save_import`'s tests write it), so `story_slots` counts it.
+    fn slot(saves: &Path, name: &str) {
+        use crate::save_import::save_layout;
+        let dir = save_layout::container_dir(&saves.join("user").join("container"), name).join("v1");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(file), b"save").unwrap();
+        fs::write(dir.join("manifest"), save_layout::manifest(name, "", &["story"])).unwrap();
+        fs::write(dir.join("blobs"), 1u32.to_le_bytes()).unwrap();
+        fs::write(dir.join("0"), b"story").unwrap();
     }
 
     #[test]
@@ -524,14 +529,8 @@ mod tests {
 
         let moved = delete(data, "100 run").unwrap();
         assert!(!exists(data, "100 run"));
-        assert!(
-            moved
-                .join("saves")
-                .join("user")
-                .join("container")
-                .join("SARC1")
-                .is_file()
-        );
+        let container = moved.join("saves").join("user").join("container");
+        assert!(crate::save_import::save_layout::container_dir(&container, "SARC1").is_dir());
         assert!(delete(data, "").is_err());
         assert!(saves_dir(data, "").parent().unwrap().is_dir());
     }
