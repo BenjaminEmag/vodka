@@ -17,6 +17,39 @@ pub(crate) mod save_layout;
 pub(crate) const TITLE: &str = "7952987A";
 
 use save_layout::linked;
+use serde::{Deserialize, Serialize};
+
+mod backup;
+pub(crate) mod commands;
+pub(crate) use backup::before_update;
+
+const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
+const SAVE_BUSY: &str = "Stop the current operation before changing saves.";
+
+enum Reason {
+    Manual,
+    Import(String),
+    Restore,
+    Update(String),
+}
+
+impl Reason {
+    fn description(&self) -> String {
+        match self {
+            Self::Manual => "Manual backup".into(),
+            Self::Import(source) => format!("Before import from {source}"),
+            Self::Restore => "Before restore".into(),
+            Self::Update(version) => format!("Before update to v{version}"),
+        }
+    }
+
+    fn collision(&self) -> &'static str {
+        match self {
+            Self::Import(_) => "Backup already exists. Please retry the import.",
+            _ => "Backup already exists. Please retry.",
+        }
+    }
+}
 
 fn plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !linked(&m))
@@ -31,17 +64,25 @@ fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-fn modified_seconds(path: &Path) -> u64 {
+fn modified_seconds(path: &Path) -> Option<u64> {
     fs::metadata(path)
-        .and_then(|m| m.modified())
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs())
+        .map(|d| d.as_secs())
 }
 
-/// Use the same version and manifest date as the runtime, without migrating
-/// legacy blobs, pruning older versions or clearing staged writes.
-fn story_date(slot: &fs::DirEntry) -> Option<u64> {
+#[derive(Debug)]
+struct Story {
+    name: String,
+    newest: Option<u64>,
+    label: Option<String>,
+}
+
+/// Use the runtime's readable version and display name, without migration or cleanup.
+fn story(slot: &fs::DirEntry) -> Option<Story> {
     let file = slot.file_name();
     let name = file.to_str()?;
     if !name.starts_with("SARC") || name.contains('.') || !plain_dir(&slot.path()) {
@@ -51,8 +92,7 @@ fn story_date(slot: &fs::DirEntry) -> Option<u64> {
         let legacy = save_layout::legacy_name(name)?;
         let versioned = save_layout::container_dir(slot.path().parent()?, &legacy);
         if versioned.try_exists().ok()? {
-            // Runtime migration defers to a committed slot and refuses to
-            // overwrite a torn one. Do not count its stale predecessor.
+            // A committed or torn version takes precedence over the legacy folder.
             if !plain_dir(&versioned) {
                 return None;
             }
@@ -62,18 +102,26 @@ fn story_date(slot: &fs::DirEntry) -> Option<u64> {
                 }
             }
         }
-        return save_layout::legacy_contents(&slot.path())
-            .ok()?
+        let contents = save_layout::legacy_contents(&slot.path()).ok()?;
+        let newest = contents
             .blobs
             .into_iter()
             .filter(|(_, _, size)| *size > 0)
             .map(|(_, path, _)| modified_seconds(&path))
-            .max();
+            .max()?;
+        return Some(Story {
+            name: legacy,
+            newest,
+            label: contents.display,
+        });
     }
 
     let (path, manifest) = current_version(&slot.path()).ok()??;
-    (!manifest.blobs.is_empty() && data_file(&path.join("0")))
-        .then(|| modified_seconds(&path.join(save_layout::MANIFEST)))
+    (!manifest.blobs.is_empty() && data_file(&path.join("0"))).then(|| Story {
+        name: manifest.name,
+        newest: modified_seconds(&path.join(save_layout::MANIFEST)),
+        label: Some(manifest.display),
+    })
 }
 
 /// Read-only counterpart of xgamesave::current. A first write may have only
@@ -102,21 +150,112 @@ fn current_version(dir: &Path) -> io::Result<Option<(PathBuf, save_layout::Manif
     ))
 }
 
-pub(crate) fn story_slots(saves: &Path) -> (usize, u64) {
-    let mut slots = 0;
-    let mut newest = 0;
+// A slot name is only unique within its profile and title. Keep these separate
+// from storage names (legacy and versioned directories can denote the same slot).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Slot {
+    profile: String,
+    title: String,
+    name: String,
+}
+
+#[derive(Debug, Default)]
+struct Inventory {
+    slots: std::collections::BTreeMap<Slot, PathBuf>,
+    newest: Option<u64>,
+    label: Option<String>,
+}
+
+fn inventory(saves: &Path) -> Inventory {
+    let mut result = Inventory::default();
     if !plain_dir(saves) {
-        return (0, 0);
+        return result;
     }
     for profile in entries(saves).filter(|e| plain_dir(&e.path())) {
         for title in entries(&profile.path()).filter(|e| plain_dir(&e.path())) {
-            for time in entries(&title.path()).filter_map(|slot| story_date(&slot)) {
-                slots += 1;
-                newest = newest.max(time);
+            for entry in entries(&title.path()) {
+                let Some(story) = story(&entry) else { continue };
+                if story.newest > result.newest {
+                    result.newest = story.newest;
+                    result.label = story.label.filter(|s| !s.trim().is_empty());
+                } else if story.newest == result.newest {
+                    // Don't guess which of two equally recent slots to label.
+                    result.label = None;
+                }
+                result.slots.insert(
+                    Slot {
+                        profile: profile.file_name().to_string_lossy().into_owned(),
+                        title: title.file_name().to_string_lossy().into_owned(),
+                        name: story.name,
+                    },
+                    entry.path(),
+                );
             }
         }
     }
-    (slots, newest)
+    result
+}
+
+pub(crate) fn story_slots(saves: &Path) -> (usize, u64) {
+    let found = inventory(saves);
+    (found.slots.len(), found.newest.unwrap_or_default())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentSaves {
+    data_dir: PathBuf,
+    path: PathBuf,
+    slots: usize,
+    newest: Option<u64>,
+    label: Option<String>,
+}
+
+/// The folder holding save profile `profile`'s `saves` and save backups
+/// ([`crate::profiles::root_dir`]), once the data folder and the profile are
+/// checked. The Saves page works on the active profile's.
+pub(crate) fn profile_root(data_dir: &Path, profile: &str) -> Result<PathBuf> {
+    let data_dir = crate::config::data_dir(data_dir)?;
+    ensure!(
+        crate::profiles::exists(&data_dir, profile),
+        "Save profile {profile} no longer exists. Pick another one on the Play screen."
+    );
+    let root = crate::profiles::root_dir(&data_dir, profile);
+    crate::profiles::ensure_unlinked(&data_dir, &root.join("saves"))?;
+    Ok(root)
+}
+
+fn current_saves(data_dir: &Path, profile: &str) -> Result<CurrentSaves> {
+    let root = profile_root(data_dir, profile)?;
+    let data_dir = crate::config::data_dir(data_dir)?;
+    let path = root.join("saves");
+    if regular_directory(&path)? {
+        fs::read_dir(&path).with_context(|| format!("Reading {}", path.display()))?;
+    }
+    let found = inventory(&path);
+    Ok(CurrentSaves {
+        data_dir,
+        path,
+        slots: found.slots.len(),
+        newest: found.newest,
+        label: found.label,
+    })
+}
+
+fn regular_directory(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && !linked(&meta),
+                "Expected a regular directory at {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("Checking {}", path.display())),
+    }
 }
 
 // Unlike best-effort discovery, a staged scan must not skip unreadable entries.
@@ -209,8 +348,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     let mut pending = vec![(from.to_owned(), to.to_owned())];
     let mut copied = 0;
     while let Some((dir, dest)) = pending.pop() {
-        fs::create_dir(&dest)?;
-        for entry in fs::read_dir(dir)? {
+        fs::create_dir(&dest).with_context(|| format!("Creating {}", dest.display()))?;
+        for entry in fs::read_dir(&dir).with_context(|| format!("Reading {}", dir.display()))? {
             let entry = entry?;
             let target = dest.join(entry.file_name());
             // DirEntry::metadata does not follow symlinks.
@@ -237,7 +376,15 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
                     .with_context(|| format!("Creating {}", target.display()))?;
                 let bytes = io::copy(&mut input, &mut output)
                     .with_context(|| format!("Copying {}", source.display()))?;
-                ensure!(bytes == metadata.len(), "Save changed while copying {}", source.display());
+                ensure!(
+                    bytes == metadata.len(),
+                    "Save changed while copying {}",
+                    source.display()
+                );
+                // Keep the original save chronology across imports, backups and restores.
+                output
+                    .set_modified(metadata.modified()?)
+                    .with_context(|| format!("Preserving the save date on {}", target.display()))?;
                 copied += 1;
             }
         }
@@ -245,10 +392,14 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
-/// Copies the saves of `source` (a `data` folder) into save profile
-/// `profile` of VODKA's `data_dir` (empty: the default profile), after
-/// moving that profile's own saves to `saves-backup-<time>` beside them.
-pub(crate) fn import_saves(source: &Path, data_dir: &Path, profile: &str) -> Result<String> {
+/// Use filesystem identity for case aliases, symlinks, junctions and mapped
+/// drives. Check containment before creating even a staging directory.
+pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf> {
+    separate_from(source, &data_dir.join(TITLE).join("saves"))
+}
+
+/// [`separate_source`] for a save profile's own `saves` folder `to`.
+fn separate_from(source: &Path, to: &Path) -> Result<PathBuf> {
     let saves = source.join(TITLE).join("saves");
     ensure!(
         plain_dir(&saves),
@@ -256,93 +407,184 @@ pub(crate) fn import_saves(source: &Path, data_dir: &Path, profile: &str) -> Res
         source.display()
     );
     let from = fs::canonicalize(saves)?;
-    let data_dir = crate::config::data_dir(data_dir)?;
-    ensure!(
-        crate::profiles::exists(&data_dir, profile),
-        "Save profile {profile} no longer exists"
-    );
-    // The folder that holds the profile's `saves`: the title folder for the
-    // default profile, `profiles\<name>` for a named one.
-    let to = crate::profiles::saves_dir(&data_dir, profile);
-    let title = to.parent().context("Save folder has no parent")?.to_owned();
-
-    // Check the nearest existing ancestor before creating a directory that
-    // could be inside the source. Resolve aliases in either direction.
-    let parent = title
-        .ancestors()
-        .find(|p| p.exists())
-        .context("Missing destination drive")?;
-    if fs::canonicalize(parent)?.starts_with(&from)
-        || (to.try_exists()? && from.starts_with(fs::canonicalize(&to)?))
+    let to = to.to_owned();
+    let mut parent = to.as_path();
+    while !parent.try_exists()? {
+        parent = parent.parent().context("Missing destination drive")?;
+    }
+    let resolved = fs::canonicalize(parent)?;
+    if resolved.starts_with(&from)
+        || (parent == to
+            && (from.starts_with(&resolved) || same_file::is_same_file(&from, &resolved)?))
     {
         bail!("Choose a save folder separate from the current VODKA saves.");
     }
-    fs::create_dir_all(&title)?;
-    let staging = tempfile::tempdir_in(&title)?;
-    let staged = staging.path().join("saves");
-    let copied = copy_tree(&from, &staged).context("Copying the saves")?;
-    validate_staged_saves(&staged)?;
+    Ok(from)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreview {
+    source: PathBuf,
+    data_dir: PathBuf,
+    /// The save profile the import goes into (empty: the default one).
+    #[serde(default)]
+    profile: String,
+    slots: usize,
+    newest: Option<u64>,
+    current_newest: Option<u64>,
+    older: bool,
+    replaced_slots: Vec<Slot>,
+}
+
+fn comparison(
+    source: &Path,
+    data_dir: &Path,
+    profile: &str,
+    incoming: &Inventory,
+    current: &Inventory,
+) -> ImportPreview {
+    ImportPreview {
+        source: source.to_owned(),
+        data_dir: data_dir.to_owned(),
+        profile: profile.to_owned(),
+        slots: incoming.slots.len(),
+        newest: incoming.newest,
+        current_newest: current.newest,
+        older: matches!((incoming.newest, current.newest), (Some(a), Some(b)) if a < b),
+        replaced_slots: incoming
+            .slots
+            .keys()
+            .filter(|s| current.slots.contains_key(s))
+            .cloned()
+            .collect(),
+    }
+}
+
+fn preview(source: &Path, data_dir: &Path, profile: &str) -> Result<ImportPreview> {
+    let active = profile_root(data_dir, profile)?.join("saves");
+    regular_directory(&active)?;
+    let incoming = inventory(&separate_from(source, &active)?);
     ensure!(
-        story_slots(&staged).0 > 0,
+        !incoming.slots.is_empty(),
         "No story saves in {}",
         source.display()
     );
+    Ok(comparison(source, data_dir, profile, &incoming, &inventory(&active)))
+}
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Imported {
+    slots: usize,
+    files: u64,
+    backup_id: Option<String>,
+    message: String,
+}
+
+// The original picker replaces a whole tree. The Saves page confirms a
+// slot-level preview and carries over live slots absent from the source.
+// Never merge version histories or use paths from the confirmation payload.
+fn keep_other_slots(
+    current: &Inventory,
+    active: &Path,
+    incoming: &Inventory,
+    staged: &Path,
+) -> Result<()> {
+    for (slot, path) in &current.slots {
+        if incoming.slots.contains_key(slot) {
+            continue;
+        }
+        let dest = staged.join(path.strip_prefix(active)?);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        copy_tree(path, &dest).with_context(|| format!("Keeping current slot {}", slot.name))?;
+    }
+    validate_staged_saves(staged)?;
+    let merged = inventory(staged);
+    for slot in current.slots.keys() {
+        ensure!(
+            merged.slots.contains_key(slot),
+            "Cannot preserve save slot {}",
+            slot.name
+        );
+    }
+    Ok(())
+}
+
+fn import(
+    source: &Path,
+    data_dir: &Path,
+    profile: &str,
+    confirmed: Option<&ImportPreview>,
+    label: Option<&str>,
+) -> Result<Imported> {
+    // The profile's folder: backups are made beside its saves.
+    let title = profile_root(data_dir, profile)?;
+    let active = title.join("saves");
+    regular_directory(&active)?;
+    let from = separate_from(source, &active)?;
+    fs::create_dir_all(&title)?;
+    let staging = tempfile::tempdir_in(&title)?;
+    let staged = staging.path().join("saves");
+    let files = copy_tree(&from, &staged).context("Copying the saves")?;
+    validate_staged_saves(&staged)?;
+    let incoming = inventory(&staged);
+    ensure!(
+        !incoming.slots.is_empty(),
+        "No story saves in {}",
+        source.display()
+    );
+    if let Some(expected) = confirmed {
+        let current = inventory(&active);
+        ensure!(
+            *expected == comparison(source, data_dir, profile, &incoming, &current),
+            "Saves changed. Review the import again."
+        );
+        keep_other_slots(&current, &active, &incoming, &staged)?;
+    }
+
+    let name = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| source.display().to_string());
     // A new profile's empty saves folder needs no backup. remove_dir only
     // takes an empty directory, so saves are never lost here.
-    if fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir() && !linked(&m))
-        && fs::read_dir(&to)?.next().is_none()
-    {
-        fs::remove_dir(&to)?;
+    if plain_dir(&active) && fs::read_dir(&active)?.next().is_none() {
+        fs::remove_dir(&active)?;
     }
-    let backup = install_staged_saves(&staged, &title)?;
-    let note = backup.map_or_else(String::new, |path| {
+    let backup = backup::install(&staged, &title, Reason::Import(name))?;
+    let note = backup.as_ref().map_or_else(String::new, |b| {
         format!(
             " Your previous VODKA saves were kept in {}.",
-            path.display()
+            b.path.display()
         )
     });
-    Ok(format!("Imported {copied} save files.{note}"))
+    Ok(Imported {
+        slots: incoming.slots.len(),
+        files,
+        backup_id: backup.map(|b| b.id),
+        message: format!("Imported {files} save files.{note}"),
+    })
 }
 
-fn install_staged_saves(staged: &Path, title: &Path) -> Result<Option<PathBuf>> {
-    let to = title.join("saves");
-    let backup = match fs::symlink_metadata(&to) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_dir() && !linked(&metadata),
-                "Cannot replace {}. The active saves must be a regular directory.",
-                to.display()
-            );
-            let stamp = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let backup = title.join(format!("saves-backup-{stamp}"));
-            ensure!(
-                !backup.try_exists()?,
-                "Backup already exists. Please retry the import."
-            );
-            fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
-            Some(backup)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).context("Checking the current saves"),
-    };
-    install_or_restore(staged, &to, backup.as_deref())?;
-    Ok(backup)
+/// Replaces save profile `profile`'s saves (empty: the default profile's)
+/// with those of `source`, keeping the old ones as a backup.
+pub(crate) fn import_saves(source: &Path, data_dir: &Path, profile: &str) -> Result<String> {
+    Ok(import(source, data_dir, profile, None, None)?.message)
 }
 
-fn install_or_restore(staged: &Path, to: &Path, backup: Option<&Path>) -> Result<()> {
+fn install_or_restore(staged: &Path, to: &Path, backup: Option<&Path>, action: &str) -> Result<()> {
     if let Err(error) = fs::rename(staged, to) {
         if let Some(backup) = backup {
             fs::rename(backup, to).with_context(|| {
                 format!(
-                    "Import failed ({error}). Restore your previous saves from {}",
+                    "{action} failed ({error}). Restore your previous saves from {}",
                     backup.display()
                 )
             })?;
         }
-        return Err(error).context("Installing the imported saves");
+        return Err(error).with_context(|| format!("{action} at {}", to.display()));
     }
     Ok(())
 }
@@ -350,6 +592,8 @@ fn install_or_restore(staged: &Path, to: &Path, backup: Option<&Path>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod page;
 
     const LEGACY: &str = "saves/profile/game/SARC0001/save";
 
@@ -701,7 +945,7 @@ mod tests {
         assert!(fs::metadata(&original).unwrap().permissions().readonly());
         let previous = fs::read_dir(&title).unwrap()
             .map(|e| e.unwrap().path()).find(|p| p != &title.join("saves")).unwrap();
-        assert_eq!(fs::read(previous.join("profile/game/SARC0001/save")).unwrap(), b"existing");
+        assert_eq!(fs::read(previous.join(LEGACY)).unwrap(), b"existing");
     }
 
     #[test]
@@ -721,7 +965,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| p != &title.join("saves"))
-            .map(|p| fs::read(p.join("profile/game/SARC0001/save")).unwrap())
+            .map(|p| fs::read(p.join(LEGACY)).unwrap())
             .collect();
         backups.sort();
         assert_eq!(backups, [b"first".to_vec(), b"other".to_vec()]);
@@ -754,7 +998,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let title = temp.path();
         write(&title.join(LEGACY), b"original");
-        let error = install_staged_saves(&title.join("missing"), title).unwrap_err();
+        let error = backup::install(&title.join("missing"), title, Reason::Import("test".into())).unwrap_err();
         assert!(error.to_string().contains("Installing the imported saves"));
         assert_unchanged(title);
     }
@@ -768,7 +1012,7 @@ mod tests {
         write(&backup.join("old"), b"original");
         // Simulate another writer recreating the active tree during the swap.
         write(&active.join("new"), b"other");
-        let error = install_or_restore(&title.join("missing"), &active, Some(&backup)).unwrap_err();
+        let error = install_or_restore(&title.join("missing"), &active, Some(&backup), "Restore").unwrap_err();
         assert!(error.to_string().contains(&backup.display().to_string()));
         assert_eq!(fs::read(backup.join("old")).unwrap(), b"original");
         assert_eq!(fs::read(active.join("new")).unwrap(), b"other");

@@ -88,6 +88,16 @@ pub(crate) fn profiles_dir(data_dir: &Path) -> PathBuf {
     title_dir(data_dir).join(larp_profile::PROFILES)
 }
 
+/// The folder that holds profile `name`'s `saves` and its save backups: the
+/// title folder for the default profile, `profiles\<name>` for a named one.
+pub fn root_dir(data_dir: &Path, name: &str) -> PathBuf {
+    if name.is_empty() {
+        title_dir(data_dir)
+    } else {
+        profiles_dir(data_dir).join(name)
+    }
+}
+
 /// The folder with profile `name`'s look, picture and mods (empty: the
 /// default profile, whose folder is `default-profile`).
 pub fn meta_dir(data_dir: &Path, name: &str) -> PathBuf {

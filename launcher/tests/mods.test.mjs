@@ -75,25 +75,25 @@ test('the save profile folder comes first and marks the shared mods it skips', a
     const html = renderMods(list, '', false, false)
     const own = html.indexOf('id="mods-open-profile"')
     assert.ok(own > 0 && own < html.indexOf('id="mods-open-default"'), language)
-    assert.ok(html.includes(t('Save profile') + ': Old &amp; new'), language)
+    assert.ok(html.includes(t('Saves profile') + ': Old &amp; new'), language)
     assert.equal(html.split(t('Off for this save profile')).length - 1, 1, language)
-    assert.ok(!html.includes(t('Save profile') + ': ' + t('Default')), language)
-    assert.ok(renderMods({ ...list, profile: '' }, '', false, false).includes(t('Save profile') + ': ' + t('Default')), language)
+    assert.ok(!html.includes(t('Saves profile') + ': ' + t('Default')), language)
+    assert.ok(renderMods({ ...list, profile: '' }, '', false, false).includes(t('Saves profile') + ': ' + t('Default')), language)
   }
   await setLanguage('en')
 })
 
-const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'streamline', 'mfg', 'fsr', 'xess']
+const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg', 'fsr', 'xess']
   .map(id => ({ id, status: 'Verified' }))
-const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false }
+const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false, frameWarp: 'off' }
 test('only recommend packages needed by the selected GPU and features', () => {
   const plan = (vendorId, overrides) => runtimePlan(packages, { vendorId }, { ...settings, ...overrides }).recommended.map(p => p.id)
   assert.deepEqual(plan(0x1002), ['agility', 'sdl', 'fsr'])
-  assert.deepEqual(plan(0x1002, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true }), ['agility', 'sdl', 'fsr'])
+  assert.deepEqual(plan(0x1002, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true, frameWarp: 'on' }), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'xess'])
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])
-  assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, generation: '3x', unlocker: true }),
-    ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'streamline', 'mfg'])
+  assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, frameWarp: 'on', generation: '3x', unlocker: true }),
+    ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg'])
   assert.equal(vendor({ vendorId: 0x1002, gpu: 'NVIDIA' }), 'amd')
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')
