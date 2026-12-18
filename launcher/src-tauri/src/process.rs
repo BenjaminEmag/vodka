@@ -377,11 +377,17 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
 /// shared ones (`mods` beside vodka.exe, `LARP_MODS_DIR`) only when the
 /// profile wants them. All are always set, so values inherited from the
 /// player's environment never pick another profile's saves or mods.
+///
+/// The mods folder is passed only when it holds something: the shader
+/// cache's warm manifest hashes it, and an empty one (every profile's, at
+/// first) would otherwise give each profile entries of its own.
 fn save_profile_env(child: &mut Command, data: &Path, profile: &str) {
     let shared_mods = crate::profiles::read_meta(data, profile).shared_mods;
+    let mods = crate::profiles::mods_dir(data, profile);
+    let has_mods = fs::read_dir(&mods).is_ok_and(|mut entries| entries.next().is_some());
     child
         .env("LARP_SAVE_PROFILE", profile)
-        .env("LARP_PROFILE_MODS_DIR", crate::profiles::mods_dir(data, profile))
+        .env("LARP_PROFILE_MODS_DIR", if has_mods { mods.into_os_string() } else { Default::default() })
         .env("LARP_SHARED_MODS", if shared_mods { "1" } else { "0" });
 }
 
@@ -2963,7 +2969,15 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
+        // An empty mods folder is not passed, so the shader cache's warm
+        // manifest stays the one every profile without mods shares.
+        assert_eq!(var(&child, "LARP_PROFILE_MODS_DIR").as_deref(), Some(""));
         let mods = crate::profiles::mods_dir(&data, "Modded");
+        fs::create_dir_all(&mods).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(var(&child, "LARP_PROFILE_MODS_DIR").as_deref(), Some(""));
+        fs::write(mods.join("x.asi"), b"mod").unwrap();
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(var(&child, "LARP_PROFILE_MODS_DIR"), Some(mods.to_string_lossy().into_owned()));
         assert_eq!(var(&child, "LARP_SHARED_MODS").as_deref(), Some("1"));
         crate::profiles::set_shared_mods(&data, "Modded", false).unwrap();

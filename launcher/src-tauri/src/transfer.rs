@@ -372,22 +372,26 @@ fn read_entry(archive: &mut ZipArchive<File>, index: usize, limit: u64) -> Resul
 /// Unpacks entry `index` to `parts` under `dir`, streaming it to the file
 /// (saves, storage and mods can be large) and stopping at the size the ZIP
 /// declares, so an entry that unpacks to more is refused, not followed.
+/// Nothing is written through a link in the data folder, nor over a file
+/// already there (a ZIP naming one file twice is refused).
 fn unpack_under(
     archive: &mut ZipArchive<File>,
     index: usize,
+    data_dir: &Path,
     dir: &Path,
     parts: &[String],
 ) -> Result<()> {
     let path = parts
         .iter()
         .fold(dir.to_owned(), |path, part| path.join(part));
+    profiles::ensure_unlinked(data_dir, &path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let entry = archive.by_index(index).context("Reading the ZIP file")?;
     let name = entry.name().to_owned();
     let size = entry.size();
-    let mut file = File::create(&path).with_context(|| format!("Writing {}", path.display()))?;
+    let mut file = File::create_new(&path).with_context(|| format!("Writing {}", path.display()))?;
     let written = std::io::copy(&mut entry.take(size + 1), &mut file)
         .with_context(|| format!("Unpacking {name}"))?;
     ensure!(written == size, "{name} in the ZIP file is damaged");
@@ -481,6 +485,7 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
                     unpack_under(
                         &mut archive,
                         index,
+                        data_dir,
                         &profiles::saves_dir(data_dir, &name),
                         &parts,
                     )?;
@@ -491,6 +496,7 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
                     unpack_under(
                         &mut archive,
                         index,
+                        data_dir,
                         &profiles::storage_dir(data_dir, &name),
                         &parts,
                     )?;
@@ -500,6 +506,7 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
                     unpack_under(
                         &mut archive,
                         index,
+                        data_dir,
                         &profiles::mods_dir(data_dir, &name),
                         &parts,
                     )?;
@@ -534,6 +541,7 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
                     if let Some((ext, _)) = profiles::image_kind(&bytes) {
                         picture = true;
                         let dir = profiles::meta_dir(data_dir, &name);
+                        profiles::ensure_unlinked(data_dir, &dir)?;
                         fs::create_dir_all(&dir)?;
                         fs::write(
                             dir.join(format!("{}.{ext}", profiles::PICTURE_STEM)),

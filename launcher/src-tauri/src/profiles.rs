@@ -131,6 +131,7 @@ pub fn copy_storage(data_dir: &Path, from: &str, to: &str) -> Result<()> {
         storage_dir(data_dir, "")
     };
     if source.is_dir() {
+        ensure_unlinked(data_dir, &target)?;
         copy_tree(&source, &target).context("Copying the in-game options")?;
     }
     Ok(())
@@ -210,16 +211,71 @@ fn ensure_free(data_dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `meta` is of a link: a symbolic link, or on Windows any reparse
+/// point (a junction too), as `save_import` checks.
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
+/// Refuses `path`, inside the title's data folder, when it or a folder
+/// between that folder and it is a link: profile changes write only inside
+/// the data folder, never through a link someone left there. Parts that do
+/// not exist yet are fine; the launcher makes them as plain folders.
+pub(crate) fn ensure_unlinked(data_dir: &Path, path: &Path) -> Result<()> {
+    let base = title_dir(data_dir);
+    let inside = path
+        .strip_prefix(&base)
+        .with_context(|| format!("{} is outside the data folder", path.display()))?;
+    let mut current = base;
+    for part in inside.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if linked(&meta) => bail!(
+                "{} is a link. Profiles only write inside the data folder: remove the link and try again.",
+                current.display()
+            ),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Checking {}", current.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies folder `from` to `to`, which callers check with [`ensure_unlinked`].
+/// A link or special file in `from` is refused rather than followed, and
+/// every file is made new, so the copy never writes through an existing one.
 pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     fs::create_dir_all(to)?;
     let mut copied = 0;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        let meta = fs::symlink_metadata(entry.path())?;
+        if linked(&meta) || !(meta.is_dir() || meta.is_file()) {
+            bail!(
+                "{} is a link or special file. Profiles copy only plain files and folders.",
+                entry.path().display()
+            );
+        }
+        if meta.is_dir() {
             copied += copy_tree(&entry.path(), &target)?;
         } else {
-            fs::copy(entry.path(), &target)?;
+            let mut input = fs::File::open(entry.path())
+                .with_context(|| format!("Opening {}", entry.path().display()))?;
+            let mut output = fs::File::create_new(&target)
+                .with_context(|| format!("Creating {}", target.display()))?;
+            std::io::copy(&mut input, &mut output)
+                .with_context(|| format!("Copying {}", entry.path().display()))?;
             copied += 1;
         }
     }
@@ -233,37 +289,47 @@ pub fn create(data_dir: &Path, name: &str, copy_from: Option<&str>) -> Result<St
     let name = check_name(name)?;
     ensure_free(data_dir, &name)?;
     let to = saves_dir(data_dir, &name);
-    match copy_from {
-        Some(source) => {
-            ensure!(
-                exists(data_dir, source),
-                "The profile to copy no longer exists"
-            );
-            let from = saves_dir(data_dir, source);
-            if from.is_dir() {
-                copy_tree(&from, &to).context("Copying the saves")?;
-            } else {
-                fs::create_dir_all(&to)?;
-            }
-            let from_meta = meta_dir(data_dir, source);
-            let to_meta = meta_dir(data_dir, &name);
-            let mods = from_meta.join("mods");
-            if mods.is_dir() {
-                copy_tree(&mods, &to_meta.join("mods")).context("Copying the mods")?;
-            }
-            for entry in fs::read_dir(&from_meta).into_iter().flatten().flatten() {
-                let file = entry.file_name();
-                let is_meta = file == "profile.json"
-                    || Path::new(&file)
-                        .file_stem()
-                        .is_some_and(|stem| stem == PICTURE_STEM);
-                if is_meta && entry.file_type().is_ok_and(|t| t.is_file()) {
-                    fs::copy(entry.path(), to_meta.join(&file))
-                        .context("Copying the profile's look")?;
+    ensure_unlinked(data_dir, &to)?;
+    let made = (|| -> Result<()> {
+        match copy_from {
+            Some(source) => {
+                ensure!(
+                    exists(data_dir, source),
+                    "The profile to copy no longer exists"
+                );
+                let from = saves_dir(data_dir, source);
+                if from.is_dir() {
+                    copy_tree(&from, &to).context("Copying the saves")?;
+                } else {
+                    fs::create_dir_all(&to)?;
+                }
+                let from_meta = meta_dir(data_dir, source);
+                let to_meta = meta_dir(data_dir, &name);
+                let mods = from_meta.join("mods");
+                ensure_unlinked(data_dir, &to_meta.join("mods"))?;
+                if mods.is_dir() {
+                    copy_tree(&mods, &to_meta.join("mods")).context("Copying the mods")?;
+                }
+                for entry in fs::read_dir(&from_meta).into_iter().flatten().flatten() {
+                    let file = entry.file_name();
+                    let is_meta = file == "profile.json"
+                        || Path::new(&file)
+                            .file_stem()
+                            .is_some_and(|stem| stem == PICTURE_STEM);
+                    if is_meta && entry.file_type().is_ok_and(|t| t.is_file()) {
+                        fs::copy(entry.path(), to_meta.join(&file))
+                            .context("Copying the profile's look")?;
+                    }
                 }
             }
+            None => fs::create_dir_all(&to).with_context(|| format!("Creating {}", to.display()))?,
         }
-        None => fs::create_dir_all(&to).with_context(|| format!("Creating {}", to.display()))?,
+        Ok(())
+    })();
+    if let Err(error) = made {
+        // Leave no half-made profile behind (its folder was checked above).
+        let _ = fs::remove_dir_all(meta_dir(data_dir, &name));
+        return Err(error);
     }
     Ok(name)
 }
@@ -329,6 +395,7 @@ pub fn read_meta(data_dir: &Path, name: &str) -> Meta {
 pub(crate) fn write_meta(data_dir: &Path, name: &str, meta: &Meta) -> Result<()> {
     ensure!(exists(data_dir, name), "That profile no longer exists");
     let dir = meta_dir(data_dir, name);
+    ensure_unlinked(data_dir, &dir)?;
     fs::create_dir_all(&dir)?;
     let file = dir.join("profile.json");
     let staged = dir.join("profile.json.new");
@@ -417,6 +484,7 @@ pub fn set_picture(data_dir: &Path, name: &str, source: Option<&Path>) -> Result
         None => None,
     };
     let dir = meta_dir(data_dir, name);
+    ensure_unlinked(data_dir, &dir)?;
     fs::create_dir_all(&dir)?;
     for old in picture_files(data_dir, name) {
         fs::remove_file(&old).with_context(|| format!("Removing {}", old.display()))?;
@@ -475,6 +543,56 @@ mod tests {
         fs::write(dir.join("manifest"), save_layout::manifest(name, "", &["story"])).unwrap();
         fs::write(dir.join("blobs"), 1u32.to_le_bytes()).unwrap();
         fs::write(dir.join("0"), b"story").unwrap();
+    }
+
+    /// A junction at `link` to `target`: a link Windows makes without admin rights.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// Nothing is written through a link in the data folder, and a link in a
+    /// profile being copied is refused rather than followed.
+    #[cfg(windows)]
+    #[test]
+    fn profile_changes_never_write_or_copy_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(title_dir(&data)).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // `profiles` itself pointing elsewhere.
+        junction(&profiles_dir(&data), &outside);
+        let error = create(&data, "Main", None).unwrap_err();
+        assert!(error.to_string().contains("is a link"), "{error}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir(profiles_dir(&data)).unwrap();
+
+        // A link inside the profile to copy.
+        slot(&saves_dir(&data, ""), "SARC0");
+        let secret = dir.path().join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("key"), b"private").unwrap();
+        junction(&saves_dir(&data, "").join("linked"), &secret);
+        let error = create(&data, "Copy", Some("")).unwrap_err();
+        assert!(format!("{error:#}").contains("is a link or special file"), "{error:#}");
+        assert!(!profiles_dir(&data).join("Copy").join("saves").join("linked").exists());
+
+        // The import's targets are checked the same way.
+        create(&data, "Main", None).unwrap();
+        let mods = mods_dir(&data, "Main");
+        junction(&mods, &outside);
+        assert!(ensure_unlinked(&data, &mods.join("x.asi")).is_err());
+        assert!(ensure_unlinked(&data, &saves_dir(&data, "Main").join("x")).is_ok());
+        assert!(ensure_unlinked(&data, &outside).is_err(), "outside the data folder");
     }
 
     #[test]
