@@ -56,9 +56,9 @@ fn fit_stamp_uses_saved_features_and_is_quiet_with_headroom() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.paths.data_dir = temp.path().join("data");
-    fs::create_dir_all(settings::path(&config.paths.data_dir, "").parent().unwrap()).unwrap();
+    fs::create_dir_all(settings::path(&config.paths.data_dir).parent().unwrap()).unwrap();
     fs::write(
-        settings::path(&config.paths.data_dir, ""),
+        settings::path(&config.paths.data_dir),
         "ray_reconstruction = on\nframe_generation = 2x\n",
     )
     .unwrap();
@@ -96,7 +96,7 @@ fn fit_stamp_uses_saved_features_and_is_quiet_with_headroom() {
     assert!(!fits.contains("Config fit:"));
     assert!(fits.contains("\"verdict\":\"fits\""));
 
-    fs::write(settings::path(&config.paths.data_dir, ""), "").unwrap();
+    fs::write(settings::path(&config.paths.data_dir), "").unwrap();
     assert!(build(&config, &hw).contains("dlss_preset=M"));
     config.launch.dlss_int8 = "m-perf".into();
     assert!(build(&config, &hw).contains("dlss_int8=m-perf"));
@@ -215,7 +215,7 @@ fn report_uses_validated_settings_and_verified_release_stamp_without_running_it(
     paths.game_dir = base.join("game");
     paths.larp_exe = base.join("vodka.exe");
     config.launch.mfg_unlocker = base.join("private-dll-name.dll");
-    let settings = settings::path(&paths.data_dir, "");
+    let settings = settings::path(&paths.data_dir);
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(
         &settings,

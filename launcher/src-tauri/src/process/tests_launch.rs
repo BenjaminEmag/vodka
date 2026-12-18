@@ -315,7 +315,7 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     assert!(prepare_command(&cfg, root, Kind::Play).is_err());
 
     fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
-    let ini = settings::path(&cfg.paths.data_dir, "");
+    let ini = settings::path(&cfg.paths.data_dir);
     fs::create_dir_all(ini.parent().unwrap()).unwrap();
     let saved = b"frame_generator=xess\nframe_generation=2x\n";
     fs::write(&ini, saved).unwrap();

@@ -89,7 +89,7 @@ pub struct Title {
     /// The store's product id (empty if the manifest has none).
     pub store_id: String,
     /// The title's folder in the data directory (`<data>/<id>`): the
-    /// default profile's saves, settings and storage, and `profiles`.
+    /// settings file, the default profile's saves and storage, and `profiles`.
     pub data: PathBuf,
     /// Persistent local storage: our folder for it (the save profile's,
     /// [`Title::profile_storage`]) and the title's quota.
@@ -97,8 +97,8 @@ pub struct Title {
     pub storage_bytes: u64,
     /// The save profile the launcher picked (`LARP_SAVE_PROFILE`): empty
     /// for the default one, else a name [`valid_save_profile`] accepts. The
-    /// saves, the settings file and persistent local storage (where the
-    /// title keeps its own options menu) are all per profile.
+    /// saves and persistent local storage (where the title keeps its own
+    /// options menu) are per profile; the settings file is shared.
     pub save_profile: String,
 }
 
@@ -144,32 +144,20 @@ impl Title {
         self.in_profile(larp_profile::SAVES)
     }
 
-    /// The layer's settings file for the title (`crate::settings`): the
-    /// default profile's beside `saves`, a named profile's own in its folder
-    /// (`profiles/<name>/settings.ini`), so each profile keeps its own
-    /// graphics settings and the F10 overlay writes back to the right one.
+    /// The layer's settings file for the title (`crate::settings`),
+    /// `<data>/<id>/settings.ini`. Every save profile shares it: the
+    /// launcher's settings profiles choose what it holds.
     pub fn settings_file(&self) -> PathBuf {
-        self.in_profile(larp_profile::SETTINGS)
+        self.data.join(larp_profile::SETTINGS)
     }
 
-    /// For a named profile without its own settings file or storage yet (one
-    /// made before profiles had their own, or run without the launcher),
-    /// starts them as copies of the default profile's, which it used until
-    /// now. Call before the title runs and before `storage` is made.
+    /// For a named profile without its own storage yet (one made before
+    /// profiles had their own, or run without the launcher), starts it as a
+    /// copy of the default profile's, which it used until now. Call before
+    /// the title runs and before `storage` is made.
     pub fn seed_profile(&self) {
         if self.save_profile.is_empty() {
             return;
-        }
-        let default_settings = self.data.join(larp_profile::SETTINGS);
-        let own_settings = self.settings_file();
-        if default_settings.is_file() && !own_settings.exists() {
-            let copied = own_settings
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::copy(&default_settings, &own_settings).map(drop));
-            if let Err(error) = copied {
-                tracing::warn!(%error, path = %own_settings.display(), "could not start the save profile's settings file");
-            }
         }
         let default_storage = self.data.join(larp_profile::STORAGE);
         let own_storage = self.in_profile(larp_profile::STORAGE);
@@ -384,7 +372,7 @@ mod save_profile_tests {
     }
 
     #[test]
-    fn a_profile_starts_with_copies_of_the_default_settings_and_storage() {
+    fn a_profile_starts_with_a_copy_of_the_default_storage() {
         let temp = std::env::temp_dir().join(format!("larp-profile-seed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let data = temp.join("7952987A");
@@ -395,17 +383,17 @@ mod save_profile_tests {
 
         title.seed_profile();
         let own_storage = data.join("profiles").join("Modded").join("storage");
-        assert_eq!(std::fs::read_to_string(title.settings_file()).unwrap(), "frame_rate = 30\n");
+        // The settings file is shared, never copied.
+        assert_eq!(title.settings_file(), data.join("settings.ini"));
+        assert!(!data.join("profiles").join("Modded").join("settings.ini").exists());
         assert_eq!(
             std::fs::read_to_string(own_storage.join("settings").join("settings.xml")).unwrap(),
             "<gamma value=\"15\" />"
         );
 
-        // Once the profile has its own, they are kept.
-        std::fs::write(title.settings_file(), "frame_rate = 60\n").unwrap();
+        // Once the profile has its own, it is kept.
         std::fs::write(own_storage.join("settings").join("settings.xml"), "<gamma value=\"40\" />").unwrap();
         title.seed_profile();
-        assert_eq!(std::fs::read_to_string(title.settings_file()).unwrap(), "frame_rate = 60\n");
         assert_eq!(
             std::fs::read_to_string(own_storage.join("settings").join("settings.xml")).unwrap(),
             "<gamma value=\"40\" />"
@@ -428,14 +416,14 @@ mod save_profile_tests {
     }
 
     #[test]
-    fn saves_settings_and_storage_follow_the_profile() {
+    fn saves_and_storage_follow_the_profile() {
         let mut title = Title { data: PathBuf::from("data/7952987A"), ..Title::default() };
         assert_eq!(title.saves(), PathBuf::from("data/7952987A/saves"));
         assert_eq!(title.settings_file(), PathBuf::from("data/7952987A/settings.ini"));
         assert_eq!(Title::profile_storage(0x7952987A, ""), "7952987A/storage");
         title.save_profile = "Modded".into();
         assert_eq!(title.saves(), PathBuf::from("data/7952987A/profiles/Modded/saves"));
-        assert_eq!(title.settings_file(), PathBuf::from("data/7952987A/profiles/Modded/settings.ini"));
+        assert_eq!(title.settings_file(), PathBuf::from("data/7952987A/settings.ini"), "shared by every profile");
         assert_eq!(Title::profile_storage(0x7952987A, "Modded"), "7952987A/profiles/Modded/storage");
     }
 }

@@ -100,8 +100,12 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
     ensure!(file.metadata()?.is_file(), "invalid-profile");
     let mut bytes = Vec::new();
     file.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes)?;
+    parse_profile(&bytes)
+}
+
+fn parse_profile(bytes: &[u8]) -> Result<ProfileFile> {
     ensure!(bytes.len() as u64 <= MAX_PROFILE_BYTES, "invalid-profile");
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     ensure!(
         bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
         "invalid-profile"
@@ -154,16 +158,40 @@ fn available_name<'a>(config: &Config, name: &'a str) -> Result<&'a str> {
     Ok(name)
 }
 
-pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(Config, Values)> {
-    // Settings profiles change the graphics settings of the save profile
-    // that plays: each save profile keeps its own `settings.ini`.
-    let save_profile = config.launch.save_profile.trim().to_owned();
-    let data = if config.paths.data_dir.as_os_str().is_empty() {
+/// [`edit_config`], then points the save profiles linked to a renamed or
+/// deleted settings profile at its new name, or unlinks them.
+pub(crate) fn edit(base: &Path, config: Config, action: Action) -> Result<(Config, Values)> {
+    let before = config.active_profile.clone();
+    let relink = match action {
+        Action::Rename(_) => Some(false),
+        Action::Delete => Some(true),
+        _ => None,
+    };
+    let (config, values) = edit_config(base, config, action)?;
+    if let Some(deleted) = relink
+        && config.active_profile != before
+        && !config.paths.data_dir.as_os_str().is_empty()
+    {
+        let to = if deleted { "" } else { config.active_profile.as_str() };
+        // The settings profile has changed already; a link left behind only
+        // names a profile that is gone, which the launcher ignores.
+        let relinked = crate::config::data_dir(&config.paths.data_dir)
+            .and_then(|data| crate::profiles::relink_settings_profile(&data, &before, to));
+        if let Err(error) = relinked {
+            eprintln!("could not update save profiles linked to {before}: {error:#}");
+        }
+    }
+    Ok((config, values))
+}
+
+fn edit_config(base: &Path, mut config: Config, action: Action) -> Result<(Config, Values)> {
+    let path = if config.paths.data_dir.as_os_str().is_empty() {
         None
     } else {
-        Some(crate::config::data_dir(&config.paths.data_dir)?)
+        Some(settings::path(&crate::config::data_dir(
+            &config.paths.data_dir,
+        )?))
     };
-    let path = data.as_deref().map(|dir| settings::path(dir, &save_profile));
     let original = match &path {
         Some(path) => match fs::read_to_string(path) {
             Ok(text) => Some(text),
@@ -172,12 +200,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         },
         None => None,
     };
-    // A named save profile without its own file yet uses the default's.
-    let current = match (&original, &data) {
-        (None, Some(dir)) if !save_profile.is_empty() => Some(settings::read_for(dir, &save_profile)?),
-        _ => original.clone(),
-    };
-    let mut values = settings::parse(current.as_deref().unwrap_or_default());
+    let mut values = settings::parse(original.as_deref().unwrap_or_default());
     let switch = |config: &mut Config, name| {
         let outgoing = std::mem::replace(&mut config.active_profile, name);
         if outgoing != "Default" {
@@ -265,7 +288,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         // paths, DLC ownership, language, mod, window or crash-diag choices.
         config.launch = selected.launch.with_local_from(&config.launch);
         validate_selection(&config).context("invalid-profile")?;
-        let before = current.as_deref().unwrap_or_default();
+        let before = original.as_deref().unwrap_or_default();
         let after =
             settings::apply_profile(before, &selected.settings).context("invalid-profile")?;
         if before != after {
@@ -303,34 +326,201 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
             .is_some_and(|name| name.eq_ignore_ascii_case("launcher-config.json")),
         "Choose a different name from launcher-config.json."
     );
-    let profile = if config.active_profile == "Default" {
+    let json = profile_json(&config, &config.active_profile)?.context("Profile not found.")?;
+    settings::atomic_write(path, &json)
+}
+
+/// Settings profile `name` as a shareable profile file: the active one from
+/// the current settings, another from the config. None if there is none.
+pub(crate) fn profile_json(config: &Config, name: &str) -> Result<Option<Vec<u8>>> {
+    let profile = if name == "Default" {
         SettingsProfile::default()
-    } else {
+    } else if *name == config.active_profile {
         let settings = if config.paths.data_dir.as_os_str().is_empty() {
             Values::new()
         } else {
-            settings::load(
-                &crate::config::data_dir(&config.paths.data_dir)?,
-                config.launch.save_profile.trim(),
-            )?
+            settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
         };
         SettingsProfile {
             launch: config.launch.portable(),
             settings,
         }
+    } else if let Some(profile) = config.profiles.get(name) {
+        profile.clone()
+    } else {
+        return Ok(None);
     };
     let mut json = serde_json::to_vec_pretty(&ProfileFile {
-        name: config.active_profile,
+        name: name.to_owned(),
         launch: profile.launch,
         settings: profile.settings,
     })?;
     json.push(b'\n');
-    settings::atomic_write(path, &json)
+    Ok(Some(json))
+}
+
+/// A settings profile carried by a full save profile export, for the
+/// launcher to add under a free name and link to the imported save profile.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Carried {
+    pub name: String,
+    pub launch: LaunchOptions,
+    pub settings: Values,
+}
+
+/// Reads a settings profile from a full export: `settings-profile.json`, or
+/// the `settings.ini` older exports carried (with the current launch options,
+/// which they never had). Named as exported, else after save profile `name`.
+/// None if there is neither.
+pub(crate) fn carried(json: Option<&[u8]>, ini: Option<&str>, name: &str, launch: &LaunchOptions) -> Option<Carried> {
+    let named = |exported: &str| {
+        let exported: String = exported.trim().chars().take(40).collect();
+        [exported.as_str(), name, "Imported"]
+            .into_iter()
+            .find(|candidate| valid_name(candidate).is_ok() && !candidate.eq_ignore_ascii_case("Default"))
+            .unwrap_or("Imported")
+            .to_owned()
+    };
+    if let Some(file) = json.and_then(|bytes| parse_profile(bytes).ok()) {
+        return Some(Carried { name: named(&file.name), launch: file.launch, settings: file.settings });
+    }
+    ini.map(|text| Carried { name: named(""), launch: launch.portable(), settings: settings::parse(text) })
+}
+
+/// `name`, or `name (2)`, `name (3)`... whichever no settings profile has.
+fn free_name(config: &Config, name: &str) -> Option<String> {
+    let name: String = name.trim().chars().take(40).collect();
+    if available_name(config, &name).is_ok() {
+        return Some(name);
+    }
+    (2..1000)
+        .map(|index| {
+            let suffix = format!(" ({index})");
+            let prefix: String = name.chars().take(40 - suffix.len()).collect();
+            format!("{}{suffix}", prefix.trim_end())
+        })
+        .find(|candidate| available_name(config, candidate).is_ok())
+}
+
+/// Before save profiles shared one settings file, each named save profile
+/// could keep a `settings.ini` of its own. Each such file becomes a settings
+/// profile named after its save profile, linked to it, and the file is kept
+/// as `settings.ini.old`, so tuned settings carry over. If the save profile
+/// that plays had one, its settings profile becomes the active one. Returns
+/// whether anything changed.
+pub(crate) fn adopt_save_profile_settings(base: &Path, mut config: Config) -> (Config, bool) {
+    if config.paths.data_dir.as_os_str().is_empty() {
+        return (config, false);
+    }
+    let Ok(data) = crate::config::data_dir(&config.paths.data_dir) else {
+        return (config, false);
+    };
+    let mut adopted = false;
+    let mut playing = None;
+    for profile in crate::profiles::list(&data) {
+        if profile.name.is_empty() || !profile.settings_profile.is_empty() {
+            continue;
+        }
+        let file = crate::profiles::legacy_settings_file(&data, &profile.name);
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Some(link) = free_name(&config, &profile.name) else {
+            continue;
+        };
+        // Link first: a file left behind by a failed rename is then never
+        // adopted twice.
+        if let Err(error) = crate::profiles::set_settings_profile(&data, &profile.name, &link) {
+            eprintln!("could not link save profile {}: {error:#}", profile.name);
+            continue;
+        }
+        config.profiles.insert(
+            link.clone(),
+            SettingsProfile {
+                launch: config.launch.portable(),
+                settings: settings::parse(&text),
+            },
+        );
+        if let Err(error) = fs::rename(&file, file.with_extension("ini.old")) {
+            eprintln!("could not keep {} aside: {error}", file.display());
+        }
+        if profile.name == config.launch.save_profile.trim() {
+            playing = Some(link);
+        }
+        adopted = true;
+    }
+    if let Some(link) = playing {
+        match edit(base, config.clone(), Action::Select(link)) {
+            Ok((selected, _)) => return (selected, true),
+            Err(error) => eprintln!("could not switch to the playing save profile's settings: {error:#}"),
+        }
+    }
+    (config, adopted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save profile's own `settings.ini` from before they shared one file
+    /// becomes a linked settings profile, once.
+    #[test]
+    fn save_profile_settings_become_linked_settings_profiles() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let data = crate::config::data_dir(&config.paths.data_dir).unwrap();
+        let shared = settings::path(&data);
+        settings::atomic_write(&shared, b"[picture]\nupscaler = dlss\n").unwrap();
+        for (name, fps) in [("Night", "30"), ("Day", "60")] {
+            crate::profiles::create(&data, name, None).unwrap();
+            let own = crate::profiles::legacy_settings_file(&data, name);
+            settings::atomic_write(&own, format!("[picture]\nframe_rate = {fps}\n").as_bytes()).unwrap();
+        }
+        crate::profiles::create(&data, "Linked", None).unwrap();
+        crate::profiles::set_settings_profile(&data, "Linked", "Other").unwrap();
+        let kept = crate::profiles::legacy_settings_file(&data, "Linked");
+        settings::atomic_write(&kept, b"frame_rate = 20\n").unwrap();
+        config.launch.save_profile = "Night".into();
+        config.save(base).unwrap();
+
+        let config = Config::load(base).unwrap();
+        // The playing save profile's settings are now the active ones; the
+        // shared file's earlier settings were kept as a profile of their own.
+        assert_eq!(config.active_profile, "Night");
+        assert_eq!(settings::load(&data).unwrap()["frame_rate"], "30");
+        assert_eq!(config.profiles["Day"].settings["frame_rate"], "60");
+        assert_eq!(config.profiles["Profile 1"].settings["upscaler"], "dlss");
+        for name in ["Night", "Day"] {
+            assert_eq!(crate::profiles::read_meta(&data, name).settings_profile, name);
+            let old = crate::profiles::legacy_settings_file(&data, name);
+            assert!(!old.exists() && old.with_extension("ini.old").is_file(), "{name}");
+        }
+        // A save profile already linked is left alone.
+        assert_eq!(crate::profiles::read_meta(&data, "Linked").settings_profile, "Other");
+        assert!(kept.is_file() && !config.profiles.contains_key("Linked"));
+
+        assert_eq!(Config::load(base).unwrap(), config, "only once");
+    }
+
+    #[test]
+    fn save_profile_links_follow_a_rename_or_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let data = crate::config::data_dir(&config.paths.data_dir).unwrap();
+        crate::profiles::create(&data, "Run", None).unwrap();
+        let link = || crate::profiles::read_meta(&data, "Run").settings_profile;
+
+        let (config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
+        crate::profiles::set_settings_profile(&data, "Run", "Quality").unwrap();
+        let (config, _) = edit(base, config, Action::Rename("Fast".into())).unwrap();
+        assert_eq!(link(), "Fast");
+        edit(base, config, Action::Delete).unwrap();
+        assert_eq!(link(), "", "unlinked, keeping the current settings");
+    }
 
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
@@ -341,7 +531,7 @@ mod tests {
         config.save(base).unwrap();
         let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
         config.launch.vsync = true;
-        let path = settings::path(&config.paths.data_dir, "");
+        let path = settings::path(&config.paths.data_dir);
         settings::atomic_write(
             &path,
             b"[picture]\nupscaler = dlss\nframe_warp = on\ncustom = preserved\n",
@@ -379,7 +569,7 @@ mod tests {
         config.paths.data_dir = base.join("data");
         config.launch.vsync = true;
         settings::atomic_write(
-            &settings::path(&config.paths.data_dir, ""),
+            &settings::path(&config.paths.data_dir),
             b"[picture]\nframe_rate = 60\n",
         )
         .unwrap();
@@ -391,39 +581,6 @@ mod tests {
         assert!(values.is_empty());
         assert!(config.profiles["Copy"].launch.vsync);
         assert!(!config.profiles.contains_key("Default"));
-    }
-
-    /// A settings profile changes the playing save profile's own settings,
-    /// never the default's, and never which save profile plays.
-    #[test]
-    fn settings_profiles_follow_the_active_save_profile() {
-        let root = tempfile::tempdir().unwrap();
-        let base = root.path();
-        let mut config = Config::default();
-        config.paths.data_dir = base.join("data");
-        let data = crate::config::data_dir(&config.paths.data_dir).unwrap();
-        let default_ini = settings::path(&data, "");
-        settings::atomic_write(&default_ini, b"[picture]\nframe_rate = 30\n").unwrap();
-        crate::profiles::create(&data, "Modded", None).unwrap();
-        config.launch.save_profile = "Modded".into();
-
-        // Without its own file yet, the save profile starts from the default's.
-        let (config, values) = edit(base, config, Action::Create("Quality".into())).unwrap();
-        assert_eq!(values["frame_rate"], "30");
-        let own = settings::path(&data, "Modded");
-        settings::atomic_write(&own, b"[picture]\nframe_rate = 60\ncustom = kept\n").unwrap();
-
-        let (config, values) = edit(base, config, Action::Select("Default".into())).unwrap();
-        assert!(values.is_empty());
-        assert_eq!(config.launch.save_profile, "Modded");
-        let text = fs::read_to_string(&own).unwrap();
-        assert!(text.contains("custom = kept") && !text.contains("frame_rate = 60"), "{text}");
-        assert_eq!(fs::read_to_string(&default_ini).unwrap(), "[picture]\nframe_rate = 30\n");
-
-        let (config, values) = edit(base, config, Action::Select("Quality".into())).unwrap();
-        assert_eq!(values["frame_rate"], "60");
-        assert_eq!(config.launch.save_profile, "Modded");
-        assert!(!serde_json::to_string(&config.profiles).unwrap().contains("Modded"));
     }
 
     #[test]
@@ -454,7 +611,7 @@ mod tests {
         let (mut config, _) = edit(base, config, Action::Create("Quality".into())).unwrap();
         config.launch.vsync = true;
         settings::atomic_write(
-            &settings::path(&config.paths.data_dir, ""),
+            &settings::path(&config.paths.data_dir),
             b"[picture]\nframe_rate = 60\n",
         )
         .unwrap();
@@ -488,7 +645,7 @@ mod tests {
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
         assert_eq!(Config::load(base).unwrap(), loaded);
         assert_eq!(
-            settings::load(&loaded.paths.data_dir, "").unwrap()["frame_rate"],
+            settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
         );
     }
@@ -498,7 +655,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.paths.data_dir = root.path().join("data");
-        let path = settings::path(&config.paths.data_dir, "");
+        let path = settings::path(&config.paths.data_dir);
         let original = b"[picture]\nupscaler = dlss\n";
         settings::atomic_write(&path, original).unwrap();
         let (config, _) = edit(root.path(), config, Action::Create("New".into())).unwrap();
@@ -628,7 +785,7 @@ mod tests {
         let path = base.join("Invalid.json");
         let mut config = Config::default();
         config.paths.data_dir = base.join("data");
-        let ini = settings::path(&config.paths.data_dir, "");
+        let ini = settings::path(&config.paths.data_dir);
         let original = b"[picture]\nframe_rate = 60\n";
         settings::atomic_write(&ini, original).unwrap();
         let (config, _) = edit(base, config, Action::Create("Current".into())).unwrap();
@@ -691,7 +848,7 @@ mod tests {
         let base = root.path();
         let mut config = Config::default();
         config.paths.data_dir = base.join("data");
-        let ini = settings::path(&config.paths.data_dir, "");
+        let ini = settings::path(&config.paths.data_dir);
         let file = base.join("New.json");
         fs::write(
             &file,

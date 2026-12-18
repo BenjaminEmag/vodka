@@ -117,21 +117,17 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   const request = ++state.settingsRequest
   updateSyncPill()
   const dataDir = state.config.paths.dataDir
-  // The save profile the change was made for, even if the player switches before it is written.
-  const profile = state.config.launch?.saveProfile ?? ''
   const write = state.settingsQueue.then(async () => {
     if (state.config.activeProfile === 'Default' && Object.values(batch).some(value => value !== 'default')) {
       forkDefaultProfile()
       await saveConfig()
     }
-    return invoke<Values>('save_settings', { dataDir, profile, changes: batch })
+    return invoke<Values>('save_settings', { dataDir, changes: batch })
   })
   let failed = false
   state.settingsQueue = write
     .then(result => {
-      // A write for a save profile the player has switched away from must not
-      // replace the settings now shown.
-      if (request !== state.settingsRequest || profile !== (state.config.launch?.saveProfile ?? '')) return
+      if (request !== state.settingsRequest) return
       state.values = result
       if (flashLabel) flashSaved(t('Saved · {0}', t(flashLabel)))
     })
@@ -199,10 +195,7 @@ async function refreshSettings(report = false): Promise<void> {
   if (state.savingCount > 0 || Object.keys(state.pendingSettingWrites).length > 0 || !state.config.paths.dataDir) return
   const request = ++state.settingsRequest
   try {
-    const snapshot = await invoke<Values>('load_settings', {
-      dataDir: state.config.paths.dataDir,
-      profile: state.config.launch?.saveProfile ?? '',
-    })
+    const snapshot = await invoke<Values>('load_settings', { dataDir: state.config.paths.dataDir })
     if (request !== state.settingsRequest) return
     const changed = !state.settingsLoaded || JSON.stringify(snapshot) !== JSON.stringify(state.values)
     state.settingsLoaded = true

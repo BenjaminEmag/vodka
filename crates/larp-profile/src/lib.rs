@@ -3,8 +3,9 @@
 //! files live.
 //!
 //! Inside the title's data folder (`<data>\7952987A`), the default profile
-//! (empty name) uses the folders VODKA always used: `saves`, `settings.ini`
-//! and `storage`. A named profile keeps its own under `profiles\<name>`.
+//! (empty name) uses the folders VODKA always used: `saves` and `storage`. A
+//! named profile keeps its own under `profiles\<name>`. Every profile shares
+//! the title's `settings.ini`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,8 @@ pub const MAX_NAME: usize = 40;
 pub const PROFILES: &str = "profiles";
 /// Story saves.
 pub const SAVES: &str = "saves";
-/// VODKA's graphics settings.
+/// VODKA's graphics settings, beside `saves`: one file shared by every
+/// profile (`title\settings.ini`), never inside a profile's folder.
 pub const SETTINGS: &str = "settings.ini";
 /// The game's persistent local storage (its own options menu).
 pub const STORAGE: &str = "storage";
@@ -135,6 +137,6 @@ mod tests {
             title.join("profiles").join("Modded").join("saves")
         );
         assert_eq!(relative("", STORAGE), "storage");
-        assert_eq!(relative("Modded", SETTINGS), "profiles/Modded/settings.ini");
+        assert_eq!(relative("Modded", STORAGE), "profiles/Modded/storage");
     }
 }

@@ -288,7 +288,7 @@ impl Config {
         let data = &self.paths.data_dir;
         let customized = self.launch.portable() != LaunchOptions::default()
             || (!data.as_os_str().is_empty()
-                && settings::load(data, self.launch.save_profile.trim()).map_or(true, |values| !values.is_empty()));
+                && settings::load(data).map_or(true, |values| !values.is_empty()));
         if customized {
             self.active_profile = (1..)
                 .map(|index| format!("Profile {index}"))
@@ -341,7 +341,11 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
-                if config.migrate_profiles() || dirty {
+                let migrated = config.migrate_profiles();
+                // Settings kept by save profiles before they shared one file.
+                let (config, adopted) =
+                    crate::settings_profiles::adopt_save_profile_settings(base, config);
+                if migrated || adopted || dirty {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -682,7 +686,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Config::load(dir.path()).unwrap().active_profile, "Default");
         let data = dir.path().join("data");
-        let path = settings::path(&data, "");
+        let path = settings::path(&data);
         settings::atomic_write(&path, b"[picture]\nupscaler = dlss\n").unwrap();
         let legacy = serde_json::json!({ "paths": { "dataDir": data }, "launch": { "vsync": true } });
         fs::write(dir.path().join("launcher-config.json"), legacy.to_string()).unwrap();
@@ -691,7 +695,7 @@ mod tests {
         assert_eq!(loaded.active_profile, "Profile 1");
         assert!(loaded.launch.vsync);
         assert!(!loaded.profiles.contains_key("Default"));
-        assert_eq!(settings::load(&data, "").unwrap()["upscaler"], "dlss");
+        assert_eq!(settings::load(&data).unwrap()["upscaler"], "dlss");
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);
     }
 
@@ -706,7 +710,7 @@ mod tests {
             (serde_json::json!({"mipBias":-0.5}), "", "Profile 1"),
             (serde_json::json!({}), "frame_warp = on\n", "Profile 1"),
         ] {
-            settings::atomic_write(&settings::path(&data, ""), ini.as_bytes()).unwrap();
+            settings::atomic_write(&settings::path(&data), ini.as_bytes()).unwrap();
             fs::write(&file, serde_json::json!({"paths":{"dataDir":data},"launch":launch}).to_string()).unwrap();
             let loaded = Config::load(base).unwrap();
             assert_eq!(loaded.active_profile, expected);

@@ -318,23 +318,15 @@ fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> 
 }
 
 #[tauri::command]
-fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf, profile: Option<String>) -> Reply<Values> {
+fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir, profile.as_deref().unwrap_or_default())))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
 }
 
 #[tauri::command]
-fn save_settings(
-    state: State<'_, Launcher>,
-    data_dir: PathBuf,
-    profile: Option<String>,
-    changes: Values,
-) -> Reply<Values> {
+fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(
-        config::data_dir(&data_dir)
-            .and_then(|dir| settings::save(&dir, profile.as_deref().unwrap_or_default(), &changes)),
-    )
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
 }
 
 #[tauri::command]
@@ -611,15 +603,15 @@ fn create_save_profile(
     data_dir: PathBuf,
     name: String,
     copy_from: Option<String>,
-    settings_from: Option<String>,
+    options_from: Option<String>,
 ) -> Reply<String> {
     let _settings = settings_write(&state.settings_io)?;
     reply(config::data_dir(&data_dir).and_then(|dir| {
         let name = profiles::create(&dir, &name, copy_from.as_deref())?;
-        // A new profile starts with the graphics settings and in-game options
-        // of the one it was made from (a copy's source, else the active one).
-        if let Some(from) = copy_from.as_deref().or(settings_from.as_deref()) {
-            settings::copy(&dir, from, &name)?;
+        // A new profile starts with the in-game options of the one it was
+        // made from (a copy's source, else the active one). A copy also
+        // keeps its source's settings profile link (`profile.json`).
+        if let Some(from) = copy_from.as_deref().or(options_from.as_deref()) {
             profiles::copy_storage(&dir, from, &name)?;
         }
         Ok(name)
@@ -634,13 +626,28 @@ async fn export_save_profile(
     kind: transfer::Kind,
     with_mods: bool,
     path: PathBuf,
+    config: Config,
 ) -> Reply<String> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
+        // A full export carries the profile's linked settings profile.
+        let settings_profile = match kind {
+            transfer::Kind::Full => {
+                let _settings = settings_write(&state.settings_io)?;
+                let dir = reply(config::data_dir(&data_dir))?;
+                let link = profiles::read_meta(&dir, &name).settings_profile;
+                if link.is_empty() {
+                    None
+                } else {
+                    reply(settings_profiles::profile_json(&config, &link))?
+                }
+            }
+            transfer::Kind::Saves => None,
+        };
         // Saves must not be read half written.
         with_saves_idle(&state, PROFILE_BUSY, || {
             let dir = config::data_dir(&data_dir)?;
-            transfer::export(&dir, &name, kind, with_mods, &path)
+            transfer::export(&dir, &name, kind, with_mods, settings_profile.as_deref(), &path)
         })
     })
     .await
@@ -652,11 +659,12 @@ async fn import_save_profile(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
     path: PathBuf,
+    launch: config::LaunchOptions,
 ) -> Reply<transfer::Imported> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         let _settings = settings_write(&state.settings_io)?;
-        reply(config::data_dir(&data_dir).and_then(|dir| transfer::import(&dir, &path)))
+        reply(config::data_dir(&data_dir).and_then(|dir| transfer::import(&dir, &path, &launch)))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -714,6 +722,12 @@ fn set_save_profile_shared_mods(
     with_saves_idle(&state, PROFILE_BUSY, || {
         config::data_dir(&data_dir).and_then(|dir| profiles::set_shared_mods(&dir, &name, shared))
     })
+}
+
+/// Links profile `name` to settings profile `link` (empty: no link).
+#[tauri::command]
+fn set_save_profile_settings(data_dir: PathBuf, name: String, link: String) -> Reply<()> {
+    reply(config::data_dir(&data_dir).and_then(|dir| profiles::set_settings_profile(&dir, &name, &link)))
 }
 
 /// Opens profile `name`'s own mods folder in Explorer, making it first.
@@ -939,6 +953,7 @@ fn main() {
             set_save_profile_look,
             set_save_profile_picture,
             set_save_profile_shared_mods,
+            set_save_profile_settings,
             open_save_profile_mods,
             export_save_profile,
             import_save_profile,

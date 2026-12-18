@@ -6,9 +6,11 @@
 //!   hand, and VODKA imports it as well as saves zipped by the player
 //!   (the `0009…` user folder anywhere in the ZIP is the start of the saves).
 //! - **Full VODKA profile** ([`Kind::Full`]): the saves plus everything only
-//!   VODKA has: the graphics settings (`settings.ini`), the in-game options
+//!   VODKA has: the linked settings profile (`settings-profile.json`, the
+//!   launcher's shareable settings profile file), the in-game options
 //!   (`storage`), the look (`profile.json`, `picture.*`) and, if asked, the
-//!   profile's own `mods`.
+//!   profile's own `mods`. Older exports carried a `settings.ini` instead,
+//!   which an import still reads as a settings profile.
 //!
 //! Both carry `vodka-profile.json` saying which kind they are. An import
 //! always makes a new profile, so it can never overwrite saves, and reads
@@ -26,7 +28,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-use crate::{profiles, settings};
+use crate::{
+    config::LaunchOptions,
+    profiles,
+    settings_profiles::{self, Carried},
+};
+
+/// The linked settings profile in a full export.
+const SETTINGS_PROFILE: &str = "settings-profile.json";
 
 /// The file in every export that says what it holds.
 pub const MANIFEST: &str = "vodka-profile.json";
@@ -37,7 +46,7 @@ const MAX_TOTAL: u64 = 8 << 30;
 /// The icon the default profile shows when none is picked (the launcher's
 /// `DEFAULT_PROFILE_ICON`).
 const DEFAULT_ICON: &str = "palm";
-/// Largest `settings.ini` or `profile.json` an import reads.
+/// Largest settings or `profile.json` file an import reads.
 const MAX_SMALL: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +82,9 @@ pub struct Imported {
     pub saves: u64,
     pub mods: u64,
     pub message: String,
+    /// The settings profile a full export carried, for the launcher to add
+    /// and link to the new profile.
+    pub settings_profile: Option<Carried>,
 }
 
 fn now() -> u64 {
@@ -149,13 +161,15 @@ impl Writer {
 }
 
 /// Writes profile `name` (empty: the default one) to the ZIP file `to`.
-/// A full export takes the profile's own mods only with `with_mods`.
+/// A full export takes the profile's own mods only with `with_mods`, and
+/// `settings_profile` (its linked settings profile's file) if there is one.
 /// Returns a line for the player.
 pub fn export(
     data_dir: &Path,
     name: &str,
     kind: Kind,
     with_mods: bool,
+    settings_profile: Option<&[u8]>,
     to: &Path,
 ) -> Result<String> {
     ensure!(
@@ -195,8 +209,8 @@ pub fn export(
         out.bytes(MANIFEST, &serde_json::to_vec_pretty(&manifest)?)?;
         let saves = out.tree("saves", &profiles::saves_dir(data_dir, name))?;
         if kind == Kind::Full {
-            if let Ok(text) = settings::read_for(data_dir, name) {
-                out.bytes("settings.ini", text.as_bytes())?;
+            if let Some(json) = settings_profile {
+                out.bytes(SETTINGS_PROFILE, json)?;
             }
             // A named profile without storage of its own still uses the
             // default one's (the game copies it in on its first run).
@@ -300,7 +314,10 @@ fn is_user_folder(part: &str) -> bool {
 #[derive(Debug, PartialEq)]
 enum Target {
     Saves(Vec<String>),
-    Settings,
+    /// `settings-profile.json`.
+    SettingsProfile,
+    /// The `settings.ini` of older exports.
+    SettingsIni,
     Storage(Vec<String>),
     Mods(Vec<String>),
     Meta,
@@ -330,7 +347,8 @@ fn plan(entries: &[(usize, Vec<String>)], kind: Kind, root: &[String]) -> Vec<(u
                 Target::Saves(more.to_vec())
             }
             _ if kind == Kind::Saves => continue,
-            [file] if file == "settings.ini" => Target::Settings,
+            [file] if file == SETTINGS_PROFILE => Target::SettingsProfile,
+            [file] if file == "settings.ini" => Target::SettingsIni,
             [file] if file == "profile.json" => Target::Meta,
             [file]
                 if Path::new(file)
@@ -400,7 +418,9 @@ fn unpack_under(
 
 /// Reads the ZIP file `from` into a new profile. Its name is the exported
 /// profile's (or the file's), made free with a number if it is taken.
-pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
+/// `launch` gives the launch options of a settings profile read from an
+/// older export's `settings.ini`.
+pub fn import(data_dir: &Path, from: &Path, launch: &LaunchOptions) -> Result<Imported> {
     let file = File::open(from).with_context(|| format!("Opening {}", from.display()))?;
     let mut archive = ZipArchive::new(file).context("That file is not a ZIP file")?;
     ensure!(
@@ -475,6 +495,7 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
         .unwrap_or_else(|| "Imported".to_owned());
     let name = profiles::create(data_dir, &profiles::free_name(data_dir, &base), None)?;
 
+    let (mut settings_json, mut settings_ini) = (None, None);
     let unpacked = (|| -> Result<(u64, u64)> {
         let (mut saves, mut mods) = (0, 0);
         let mut meta = None;
@@ -516,23 +537,22 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
                 // One picture is kept, as `profiles::set_picture` does.
                 Target::Picture if picture => continue,
                 Target::Picture => profiles::MAX_PICTURE,
-                Target::Settings | Target::Meta => MAX_SMALL,
+                Target::SettingsProfile | Target::SettingsIni | Target::Meta => MAX_SMALL,
             };
             let bytes = read_entry(&mut archive, index, limit)?;
             match target {
                 Target::Saves(_) | Target::Storage(_) | Target::Mods(_) => unreachable!(),
-                Target::Settings => {
-                    // Only text: the game reads it as an `.ini` file.
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        settings::atomic_write(&settings::path(data_dir, &name), text.as_bytes())?;
-                    }
-                }
+                Target::SettingsProfile => settings_json = Some(bytes),
+                Target::SettingsIni => settings_ini = String::from_utf8(bytes).ok(),
                 Target::Meta => {
                     // Kept only through its known fields, checked.
                     if let Ok(read) = serde_json::from_slice::<profiles::Meta>(&bytes) {
                         meta = Some(profiles::Meta {
                             icon: profiles::check_id(&read.icon).unwrap_or_default(),
                             color: profiles::check_id(&read.color).unwrap_or_default(),
+                            // Names this machine's settings profiles; the
+                            // launcher links the carried one instead.
+                            settings_profile: String::new(),
                             ..read
                         });
                     }
@@ -576,12 +596,14 @@ pub fn import(data_dir: &Path, from: &Path) -> Result<Imported> {
     if kind == Kind::Full && saves == 0 {
         message.push_str(" The export had no saves.");
     }
+    let settings_profile = settings_profiles::carried(settings_json.as_deref(), settings_ini.as_deref(), &name, launch);
     Ok(Imported {
         name,
         kind,
         saves,
         mods,
         message,
+        settings_profile,
     })
 }
 
@@ -612,7 +634,7 @@ mod tests {
         let data = dir.path().join("data");
         profiles::create(&data, "Main", None).unwrap();
         put(&save_file(&data, "Main", "SARC0001~aa"), b"story");
-        put(&settings::path(&data, "Main"), b"frame_rate = 60\n");
+        profiles::set_settings_profile(&data, "Main", "Quality").unwrap();
         put(
             &profiles::storage_dir(&data, "Main")
                 .join("settings")
@@ -641,10 +663,11 @@ mod tests {
     fn a_full_export_brings_everything_back_as_a_new_profile() {
         let (dir, data) = sample();
         let zip = dir.path().join("main.zip");
-        let message = export(&data, "Main", Kind::Full, true, &zip).unwrap();
+        let json = br#"{"name": "Quality", "launch": {}, "settings": {"frame_rate": "60"}}"#;
+        let message = export(&data, "Main", Kind::Full, true, Some(json), &zip).unwrap();
         assert!(message.contains("with mods"), "{message}");
 
-        let imported = import(&data, &zip).unwrap();
+        let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
         assert_eq!(
             imported.name, "Main 2",
             "the old profile is never overwritten"
@@ -659,10 +682,10 @@ mod tests {
             fs::read(save_file(&data, name, "SARC0001~aa")).unwrap(),
             b"story"
         );
-        assert_eq!(
-            fs::read_to_string(settings::path(&data, name)).unwrap(),
-            "frame_rate = 60\n"
-        );
+        // The linked settings profile comes back for the launcher to add.
+        let carried = imported.settings_profile.as_ref().unwrap();
+        assert_eq!(carried.name, "Quality");
+        assert_eq!(carried.settings["frame_rate"], "60");
         assert_eq!(
             fs::read(
                 profiles::storage_dir(&data, name)
@@ -674,6 +697,7 @@ mod tests {
         );
         let meta = profiles::read_meta(&data, name);
         assert_eq!((meta.icon.as_str(), meta.color.as_str()), ("car", "pink"));
+        assert_eq!(meta.settings_profile, "", "links name this machine's settings profiles");
         assert_eq!(
             fs::read(profiles::meta_dir(&data, name).join("picture.png")).unwrap(),
             PNG
@@ -689,7 +713,7 @@ mod tests {
     fn a_saves_export_holds_only_saves() {
         let (dir, data) = sample();
         let zip = dir.path().join("saves.zip");
-        export(&data, "Main", Kind::Saves, true, &zip).unwrap();
+        export(&data, "Main", Kind::Saves, true, None, &zip).unwrap();
         let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().to_owned())
@@ -701,21 +725,44 @@ mod tests {
                 "saves/0009000000000001/00000000-0000-0000-0000-00007952987a/SARC0001~aa/v2/0"
             ]
         );
-        let imported = import(&data, &zip).unwrap();
+        let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
         assert_eq!(
             (imported.kind, imported.saves, imported.mods),
             (Kind::Saves, 1, 0)
         );
-        assert!(!settings::path(&data, &imported.name).exists());
+        assert_eq!(imported.settings_profile, None);
         assert!(!profiles::mods_dir(&data, &imported.name).exists());
+    }
+
+    #[test]
+    fn an_older_export_brings_its_settings_ini_as_a_settings_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let zip = dir.path().join("old.zip");
+        let manifest = br#"{"format": "vodka-profile", "version": 1, "kind": "full", "name": "Night"}"#;
+        zip_with(
+            &zip,
+            &[
+                (MANIFEST, manifest.as_slice()),
+                ("settings.ini", b"[picture]\nframe_rate = 30\n"),
+            ],
+        );
+        let mut launch = LaunchOptions::default();
+        launch.vsync = !launch.vsync;
+        let imported = import(&data, &zip, &launch).unwrap();
+        let carried = imported.settings_profile.unwrap();
+        assert_eq!(carried.name, "Night", "named after the save profile");
+        assert_eq!(carried.settings["frame_rate"], "30");
+        assert_eq!(carried.launch, launch.portable(), "with the current launch options");
+        assert!(!profiles::legacy_settings_file(&data, "Night").exists());
     }
 
     #[test]
     fn mods_stay_out_of_a_full_export_unless_asked() {
         let (dir, data) = sample();
         let zip = dir.path().join("full.zip");
-        export(&data, "Main", Kind::Full, false, &zip).unwrap();
-        let imported = import(&data, &zip).unwrap();
+        export(&data, "Main", Kind::Full, false, None, &zip).unwrap();
+        let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
         assert_eq!(imported.mods, 0);
         assert!(!profiles::mods_dir(&data, &imported.name).exists());
         assert!(profiles::storage_dir(&data, &imported.name).is_dir());
@@ -736,7 +783,7 @@ mod tests {
                 &zip,
                 &[(slot.as_str(), b"story".as_slice()), ("readme.txt", b"hi")],
             );
-            let imported = import(&data, &zip).unwrap();
+            let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
             assert_eq!(imported.saves, 1, "{file}");
             assert_eq!(
                 fs::read(save_file(&data, &imported.name, "SARC0002~bb")).unwrap(),
@@ -754,19 +801,19 @@ mod tests {
 
         zip_with(&zip, &[("readme.txt", b"no saves")]);
         assert!(
-            import(&data, &zip)
+            import(&data, &zip, &LaunchOptions::default())
                 .unwrap_err()
                 .to_string()
                 .contains("No game saves")
         );
 
         fs::write(&zip, b"not a zip").unwrap();
-        assert!(import(&data, &zip).is_err());
+        assert!(import(&data, &zip, &LaunchOptions::default()).is_err());
 
         let newer = br#"{"format":"vodka-profile","version":9,"kind":"full"}"#;
         zip_with(&zip, &[(MANIFEST, newer.as_slice())]);
         assert!(
-            import(&data, &zip)
+            import(&data, &zip, &LaunchOptions::default())
                 .unwrap_err()
                 .to_string()
                 .contains("newer")
@@ -790,7 +837,7 @@ mod tests {
                 ("saves/0009000000000001/a/SARC0003~cc/v2/0", b"ok"),
             ],
         );
-        let imported = import(&data, &zip).unwrap();
+        let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
         assert_eq!((imported.name.as_str(), imported.saves), ("Evil", 1));
         assert!(!dir.path().join("escape.txt").exists() && !data.join("escape.txt").exists());
         let folder = profiles::meta_dir(&data, "Evil");
@@ -815,7 +862,7 @@ mod tests {
                 ("picture.jpg", jpeg),
             ],
         );
-        let imported = import(&data, &zip).unwrap();
+        let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
         assert_eq!(profiles::picture_files(&data, &imported.name).len(), 1);
     }
 
@@ -854,7 +901,7 @@ mod tests {
                 .share_mode(0)
                 .open(save_file(&data, "Main", "SARC0001~aa"))
                 .unwrap();
-            assert!(export(&data, "Main", Kind::Saves, false, &zip).is_err());
+            assert!(export(&data, "Main", Kind::Saves, false, None, &zip).is_err());
             assert_eq!(fs::read(&zip).unwrap(), b"earlier backup");
             let left: Vec<_> = fs::read_dir(dir.path())
                 .unwrap()
@@ -865,7 +912,7 @@ mod tests {
         }
 
         // Once it can, the export replaces the earlier ZIP.
-        export(&data, "Main", Kind::Saves, false, &zip).unwrap();
+        export(&data, "Main", Kind::Saves, false, None, &zip).unwrap();
         assert!(ZipArchive::new(File::open(&zip).unwrap()).is_ok());
     }
 
@@ -880,8 +927,8 @@ mod tests {
             b"<gamma value=\"15\" />",
         );
         let zip = dir.path().join("Default.zip");
-        export(&data, "", Kind::Full, false, &zip).unwrap();
-        let imported = import(&data, &zip).unwrap();
+        export(&data, "", Kind::Full, false, None, &zip).unwrap();
+        let imported = import(&data, &zip, &LaunchOptions::default()).unwrap();
         assert_eq!(
             imported.name, "Default copy",
             "default cannot be a profile name"

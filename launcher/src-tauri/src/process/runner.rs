@@ -128,8 +128,7 @@ impl Runner {
         self.check_cancelled()?;
         if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);
-            let data = config::data_dir(&config.paths.data_dir)?;
-            settings::save(&data, config.launch.save_profile.trim(), &changes)?;
+            settings::save(&config.paths.data_dir, &changes)?;
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;

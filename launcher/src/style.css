@@ -3235,14 +3235,6 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
   min-width: 140px;
 }
 
-.save-profile-for {
-  margin-left: 6px;
-  color: var(--accent);
-  text-transform: none;
-  letter-spacing: 0;
-  font-weight: 600;
-}
-
 .save-profile-note {
   margin: 0;
   padding: 8px 0 0;

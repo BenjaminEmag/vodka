@@ -282,4 +282,6 @@ export interface SaveProfile {
   sharedMods: boolean
   /** Mods in the profile's own folder. */
   mods: number
+  /** The settings profile picking this one switches to; empty for none. */
+  settingsProfile: string
 }

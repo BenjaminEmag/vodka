@@ -3,11 +3,12 @@
 //! folder (`<data>\7952987A\saves`), so existing saves stay where they
 //! are; a named profile keeps its saves in `profiles\<name>\saves` beside
 //! it. The game is told which one to use with `LARP_SAVE_PROFILE` (see
-//! `larp_hle::runtime::Title::saves`). Each profile also has its own graphics
-//! settings (`crate::settings::path`) and persistent local storage, where the
-//! game keeps its own options menu ([`storage_dir`]). The caches (shaders,
-//! images) are shared by every profile: they do not depend on the saves or
-//! settings.
+//! `larp_hle::runtime::Title::saves`). Each profile also has its own
+//! persistent local storage, where the game keeps its own options menu
+//! ([`storage_dir`]). The graphics settings (`crate::settings::path`) and
+//! the caches (shaders, images) are shared by every profile; a profile can
+//! link a settings profile (`crate::settings_profiles`) that the launcher
+//! switches to when the profile is picked.
 //!
 //! Each profile also has a look (a built-in icon and color, or a picture of
 //! the player's own), its own `mods` folder and a switch for whether the
@@ -51,6 +52,8 @@ pub struct Profile {
     pub shared_mods: bool,
     /// `.dll` and `.asi` files in the profile's own `mods` folder.
     pub mods: usize,
+    /// The linked settings profile, or empty for none.
+    pub settings_profile: String,
 }
 
 /// A profile's look and mod choice, kept in its `profile.json`. Missing or
@@ -63,6 +66,9 @@ pub struct Meta {
     pub icon: String,
     pub color: String,
     pub shared_mods: bool,
+    /// The settings profile picked with this one (its name in
+    /// `launcher-config.json`), or empty to keep the current settings.
+    pub settings_profile: String,
 }
 
 impl Default for Meta {
@@ -72,6 +78,7 @@ impl Default for Meta {
             icon: String::new(),
             color: String::new(),
             shared_mods: true,
+            settings_profile: String::new(),
         }
     }
 }
@@ -152,9 +159,10 @@ pub fn saves_dir(data_dir: &Path, name: &str) -> PathBuf {
     larp_profile::path(&title_dir(data_dir), name, larp_profile::SAVES)
 }
 
-/// Profile `name`'s graphics settings file (empty: the default profile).
-pub fn settings_file(data_dir: &Path, name: &str) -> PathBuf {
-    larp_profile::path(&title_dir(data_dir), name, larp_profile::SETTINGS)
+/// Where named profile `name` kept a `settings.ini` of its own before every
+/// profile shared one (`crate::settings_profiles::adopt_save_profile_settings`).
+pub fn legacy_settings_file(data_dir: &Path, name: &str) -> PathBuf {
+    profiles_dir(data_dir).join(name).join(larp_profile::SETTINGS)
 }
 
 /// `name` trimmed, if it can name a profile folder: the rule the game
@@ -208,6 +216,7 @@ pub fn list(data_dir: &Path) -> Vec<Profile> {
                 icon: meta.icon,
                 color: meta.color,
                 shared_mods: meta.shared_mods,
+                settings_profile: meta.settings_profile,
                 name,
             }
         })
@@ -435,6 +444,31 @@ pub fn set_look(data_dir: &Path, name: &str, icon: &str, color: &str) -> Result<
         ..read_meta(data_dir, name)
     };
     write_meta(data_dir, name, &meta)
+}
+
+/// Links profile `name` to settings profile `link` (empty: no link).
+pub fn set_settings_profile(data_dir: &Path, name: &str, link: &str) -> Result<()> {
+    let link = link.trim();
+    ensure!(
+        link.chars().count() <= MAX_NAME && !link.contains(char::is_control),
+        "Unknown settings profile"
+    );
+    let meta = Meta {
+        settings_profile: link.to_owned(),
+        ..read_meta(data_dir, name)
+    };
+    write_meta(data_dir, name, &meta)
+}
+
+/// Points every profile linked to settings profile `from` at `to` instead
+/// (empty: unlinks them), after it was renamed or deleted.
+pub fn relink_settings_profile(data_dir: &Path, from: &str, to: &str) -> Result<()> {
+    for name in std::iter::once(String::new()).chain(names(data_dir)) {
+        if read_meta(data_dir, &name).settings_profile == from {
+            set_settings_profile(data_dir, &name, to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sets whether the shared mods load for profile `name` as well as its own.

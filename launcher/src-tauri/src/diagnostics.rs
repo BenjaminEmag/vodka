@@ -253,7 +253,7 @@ fn report(
     let data = &config.paths.data_dir;
     let saved = data
         .is_absolute()
-        .then(|| settings::load(data, config.launch.save_profile.trim()).ok())
+        .then(|| settings::load(data).ok())
         .flatten();
     if config.validate().is_ok() {
         let opt = &config.launch;

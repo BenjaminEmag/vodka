@@ -401,7 +401,7 @@ mod tests {
             ("upscaler_mode".into(), "native".into()),
             ("frame_rate".into(), "60".into()),
         ]);
-        let original = settings::save(data.path(), "", &values).unwrap();
+        let original = settings::save(data.path(), &values).unwrap();
         let fit = evaluate_config_fit(&hw, &config, &original);
         let keys: Vec<_> = fit.trim_actions.iter().map(|a| a.key).collect();
         assert_eq!(
@@ -428,7 +428,7 @@ mod tests {
                 }
             }
         }
-        let saved = settings::save(data.path(), "", &changes).unwrap();
+        let saved = settings::save(data.path(), &changes).unwrap();
         assert_eq!(saved.get("frame_rate"), original.get("frame_rate"));
         for (key, value) in &changes {
             assert_eq!(saved.get(key), Some(value), "{key}");

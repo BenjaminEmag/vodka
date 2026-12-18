@@ -409,9 +409,7 @@ fn scan_with_interval(
 
 /// Resolve the same profile as run.rs without mounting the title, creating
 /// storage or touching saves. Standalone archive scans use the configured title.
-/// `save_profile` is the launcher's `LARP_SAVE_PROFILE`; one run.rs would refuse
-/// falls back to the default profile, since only the screen effects are read.
-fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf], save_profile: &str) -> PathBuf {
+fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
     let dir = match paths {
         [path] if path.is_dir() => Some(path),
         _ => cfg.game_dir.as_ref(),
@@ -419,15 +417,10 @@ fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf], save_profile: &str)
     let manifest = dir
         .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
         .unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let save_profile = save_profile.trim();
-    let save_profile = if larp_hle::runtime::save_profile_problem(title.id, save_profile).is_none() {
-        save_profile.to_owned()
-    } else {
-        String::new()
-    };
-    let data = cfg.data_dir.join(format!("{:08X}", title.id));
-    larp_hle::runtime::Title { data, save_profile, ..title }.settings_file()
+    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
+    // Every save profile shares the title's settings file.
+    title.data = cfg.data_dir.join(format!("{:08X}", title.id));
+    title.settings_file()
 }
 
 fn preparation_device<H>(
@@ -449,11 +442,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
-    larp_hle::settings::prepare_screen_effects(&settings_path(
-        &cfg,
-        &paths,
-        &std::env::var("LARP_SAVE_PROFILE").unwrap_or_default(),
-    ));
+    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -921,19 +910,10 @@ mod tests {
         let manifest = dir.join("MicrosoftGame.config");
         std::fs::write(&manifest, "<Game><TitleId>00ab4321</TitleId></Game>")?;
         let expected = cfg.data_dir.join("00AB4321/settings.ini");
-        assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir), ""), expected);
-        assert_eq!(settings_path(&cfg, &[dir.join("archive.rpf")], ""), expected);
-        // A named profile reads its own settings, like run.rs.
-        assert_eq!(
-            settings_path(&cfg, std::slice::from_ref(&dir), "Modded"),
-            cfg.data_dir.join("00AB4321/profiles/Modded/settings.ini")
-        );
-        // One run.rs would refuse falls back to the default profile.
-        assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir), "../x"), expected);
+        assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir)), expected);
+        assert_eq!(settings_path(&cfg, &[dir.join("archive.rpf")]), expected);
         std::fs::remove_file(manifest)?;
-        assert_eq!(settings_path(&cfg, &[], ""), cfg.data_dir.join("00000000/settings.ini"));
-        // Without a title id a named profile cannot be placed.
-        assert_eq!(settings_path(&cfg, &[], "Modded"), cfg.data_dir.join("00000000/settings.ini"));
+        assert_eq!(settings_path(&cfg, &[]), cfg.data_dir.join("00000000/settings.ini"));
         assert!(!cfg.data_dir.exists());
         std::fs::remove_dir(dir)
     }

@@ -1,9 +1,9 @@
 /* ============================================================================
  * SAVE PROFILES (Play screen)
  *
- * Each save profile keeps its own story saves, mods, graphics settings
- * (settings.ini) and in-game options. The settings profiles of
- * `../profiles.ts` change the graphics settings of the save profile that plays.
+ * Each save profile keeps its own story saves, mods and in-game options. The
+ * graphics settings are shared: a save profile can link one of the settings
+ * profiles of `../profiles.ts`, which picking the save profile switches to.
  * ============================================================================ */
 
 import { invoke } from '@tauri-apps/api/core'
@@ -11,12 +11,20 @@ import { open, save } from '@tauri-apps/plugin-dialog'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { t } from '../i18n'
-import { flushSettingWrites, saveConfig } from '../persistence'
+import { saveConfig } from '../persistence'
+import { editProfile, refreshProfileControls } from '../profiles'
 import { el } from '../render'
 import { state } from '../state'
-import type { SaveProfile, Values } from '../types'
+import type { LaunchOptions, SaveProfile, Values } from '../types'
 import { esc } from '../ui'
-import { views } from '../views'
+
+/** `import_save_profile`'s answer. */
+interface Imported {
+  name: string
+  message: string
+  /** The settings profile a full export carried, to add and link. */
+  settingsProfile: { name: string; launch: LaunchOptions; settings: Values } | null
+}
 
 let saveProfiles: SaveProfile[] | null = null
 let profileEdit: { mode: 'new' | 'duplicate' | 'rename'; target: string; value: string; error?: string } | null = null
@@ -181,10 +189,10 @@ function renderProfileEditor(locked: boolean): string {
     profileEdit.error
       ? profileEdit.error
       : profileEdit.mode === 'new'
-        ? t('Starts with no saves and no mods of its own, and a copy of the current graphics settings and in-game options.')
+        ? t('Starts with no saves and no mods of its own, and a copy of the current in-game options.')
         : profileEdit.mode === 'duplicate'
-          ? t('Copies the saves, graphics settings, in-game options, picture and mods into a new profile.')
-          : t('Its saves, settings, picture and mods move with it.'),
+          ? t('Copies the saves, in-game options, picture, mods and linked settings profile into a new profile.')
+          : t('Its saves, in-game options, picture and mods move with it.'),
   )
   const dis = locked ? ' disabled' : ''
   return `
@@ -249,6 +257,12 @@ function renderProfileManager(p: SaveProfile, running: boolean): string {
         </div>
 
         <div class="save-profile-panel-section">
+          <span class="save-profile-section-label">${t('Settings profile')}</span>
+          ${renderSettingsLink(p, stopped)}
+          <small class="quick-hint">${t('Picking this save profile also switches to this settings profile.')}</small>
+        </div>
+
+        <div class="save-profile-panel-section">
           <span class="save-profile-section-label">${t('Mods')}</span>
           <div class="save-profile-row-actions">
             <button type="button" class="btn sm" data-action="save-profile-open-mods"${busy}>${icons.folder}<span>${t('Open mods folder')}</span></button>
@@ -268,10 +282,10 @@ function renderProfileManager(p: SaveProfile, running: boolean): string {
           <span class="save-profile-section-label">${t('Export to ZIP')}</span>
           <div class="save-profile-row-actions">
             <button type="button" class="btn sm" data-action="save-profile-export-saves"${stopped} title="${esc(t("Only the story saves, as the game's saves folder"))}">${icons.download}<span>${t('Export saves…')}</span></button>
-            <button type="button" class="btn sm" data-action="save-profile-export-full"${stopped} title="${esc(t("Saves plus VODKA's graphics settings, in-game options and picture"))}">${icons.download}<span>${t('Export full VODKA profile…')}</span></button>
+            <button type="button" class="btn sm" data-action="save-profile-export-full"${stopped} title="${esc(t("Saves plus the linked settings profile, in-game options and picture"))}">${icons.download}<span>${t('Export full VODKA profile…')}</span></button>
             <label class="save-profile-check"><input type="checkbox" data-save-profile-export-mods${profileExportMods ? ' checked' : ''}${stopped}> ${t('Include its mods in the full export')}</label>
           </div>
-          <small class="quick-hint">${t('<b>Saves</b> is the standard export: just the story saves, to back up or copy anywhere. <b>Full VODKA profile</b> also takes the graphics settings, in-game options and picture, and imports as a complete profile.')}</small>
+          <small class="quick-hint">${t('<b>Saves</b> is the standard export: just the story saves, to back up or copy anywhere. <b>Full VODKA profile</b> also takes the linked settings profile, in-game options and picture, and imports as a complete profile.')}</small>
         </div>
       </div>
 
@@ -301,7 +315,7 @@ function renderSaveProfilesInner(): string {
     ? esc(t('{0} is no longer in your data folder. Pick another profile before playing.', active))
     : running
       ? t('Stop the game to switch or change profiles.')
-      : t('Each profile keeps its own story saves, mods, graphics settings and in-game options. The shader cache is shared.')
+      : t('Each profile keeps its own story saves, mods and in-game options. Link a settings profile to switch graphics settings with it.')
 
   const tiles = saveProfiles === null
     ? `<div class="save-profile-tile is-loading"><span class="quick-hint">${t('Loading profiles…')}</span></div>`
@@ -333,14 +347,62 @@ function renderSaveProfilesCard(): string {
   return `<section class="quick-card save-profile-card" id="save-profiles-card" aria-label="${esc(t('Saves profile'))}">${renderSaveProfilesInner()}</section>`
 }
 
-/** "for <profile>", shown beside the graphics settings headings. */
-function profileForLabel(): string {
-  return t('for {0}', saveProfileLabel(activeSaveProfile()))
+/** `base`, or `base (2)`, `base (3)`... whichever no settings profile has. */
+function freeSettingsName(base: string): string {
+  const names = [state.config.activeProfile, ...Object.keys(state.config.profiles)].map(name => name.toLowerCase())
+  const taken = (name: string) => name.toLowerCase() === 'default' || names.includes(name.toLowerCase())
+  if (!taken(base)) return base
+  for (let index = 2; ; index++) {
+    const suffix = ` (${index})`
+    const name = [...base].slice(0, 40 - suffix.length).join('').trimEnd() + suffix
+    if (!taken(name)) return name
+  }
+}
+
+/** Whether settings profile `name` exists (Default always does). */
+function settingsProfileExists(name: string): boolean {
+  return name === 'Default' || name === state.config.activeProfile || Object.hasOwn(state.config.profiles, name)
+}
+
+function settingsProfileLabel(name: string): string {
+  return name === 'Default' ? t('Default') : name
+}
+
+/** The manage panel's choice of settings profile to switch to with `p`. */
+function renderSettingsLink(p: SaveProfile, disabled: string): string {
+  const names = new Set([state.config.activeProfile, ...Object.keys(state.config.profiles)])
+  names.delete('Default')
+  const options = ['Default', ...[...names].sort((a, b) => a.localeCompare(b))]
+    .map(name => `<option value="${esc(name)}"${name === p.settingsProfile ? ' selected' : ''}>${esc(settingsProfileLabel(name))}</option>`)
+  // A link to a settings profile that is gone stays visible until changed.
+  const missing = p.settingsProfile && !settingsProfileExists(p.settingsProfile)
+    ? `<option value="${esc(p.settingsProfile)}" selected>${esc(t('{0} (missing)', p.settingsProfile))}</option>`
+    : ''
+  return `<div class="select-wrap">
+    <select class="select-native" data-save-profile-settings aria-label="${esc(t('Settings profile'))}"${disabled}>
+      <option value=""${p.settingsProfile ? '' : ' selected'}>${esc(t('None: keep the current settings'))}</option>
+      ${options.join('')}${missing}
+    </select>
+    <span class="select-chevron" aria-hidden="true">${icons.chevron}</span>
+  </div>`
+}
+
+/** Switches to the settings profile save profile `name` links, if any. */
+async function followSettingsLink(name: string): Promise<void> {
+  const link = saveProfiles?.find(p => p.name === name)?.settingsProfile ?? ''
+  if (link && settingsProfileExists(link) && link !== state.config.activeProfile) {
+    await editProfile({ kind: 'select', name: link })
+  }
+}
+
+async function linkSettingsProfile(link: string): Promise<void> {
+  const name = profileManage
+  if (name === null) return
+  await changeManagedProfile((target, dataDir) => invoke('set_save_profile_settings', { dataDir, name: target, link }))
+  if (name === activeSaveProfile()) await followSettingsLink(name)
 }
 
 function drawSaveProfiles(): void {
-  const label = el('quick-settings-profile')
-  if (label) label.textContent = profileForLabel()
   const host = el('save-profiles-card')
   if (!host) return
   const focused = document.activeElement?.id === 'save-profile-name'
@@ -373,43 +435,22 @@ function resetSaveProfiles(): void {
   profileEdit = null
 }
 
-/**
- * Shows the graphics settings of the active profile right away. Unlike
- * refreshSettings it does not wait for saves still in flight: those go to
- * another profile's file or the launcher config, and a settings write made
- * for another profile no longer changes what is shown (flushSettingWrites).
- */
-async function showActiveProfileSettings(): Promise<void> {
-  if (!state.config.paths.dataDir) return
-  const profile = activeSaveProfile()
-  const request = ++state.settingsRequest
-  try {
-    const snapshot = await invoke<Values>('load_settings', { dataDir: state.config.paths.dataDir, profile })
-    if (request !== state.settingsRequest || profile !== activeSaveProfile()) return
-    state.values = snapshot
-    if (state.tab === 'Play') views.updateQuickGraphics()
-    else if (state.tab === 'Settings') views.refreshSettingsViewPreservingFocus()
-  } catch (error) {
-    if (request === state.settingsRequest) setNotice(error, true)
-  }
-}
-
 async function selectSaveProfile(name: string): Promise<void> {
   if (name === activeSaveProfile()) return
-  // Queue the old profile's unsaved changes; each write keeps its profile.
-  void flushSettingWrites().catch(() => undefined)
   state.config.launch.saveProfile = name
   profileDeleteArmed = false
   if (profileManage !== null) profileManage = name
   profileMessage = {
-    text: t('Next time you press Play, the game loads the saves, mods and graphics settings of {0}.', saveProfileLabel(name)),
+    text: t('Next time you press Play, the game loads the saves and mods of {0}.', saveProfileLabel(name)),
     error: false,
   }
   drawSaveProfiles()
   // The Saves page shows the active profile's saves.
   state.saveOverview = undefined
   state.saveUndo = undefined
-  await Promise.all([showActiveProfileSettings(), saveConfig(`Save profile: ${saveProfileLabel(name)}`)])
+  await saveConfig(`Save profile: ${saveProfileLabel(name)}`)
+  // The linked settings profile comes with it.
+  await followSettingsLink(name)
 }
 
 /** Runs a change to profile `profileManage`, then lists the profiles again. */
@@ -461,6 +502,8 @@ async function exportManagedProfile(kind: 'saves' | 'full'): Promise<void> {
       kind,
       withMods: kind === 'full' && profileExportMods,
       path,
+      // A full export carries the linked settings profile.
+      config: state.config,
     })
     profileMessage = { text, error: false }
   } catch (error) {
@@ -485,14 +528,27 @@ async function importProfileZip(): Promise<void> {
   profileMessage = { text: t('Importing…'), error: false }
   drawSaveProfiles()
   try {
-    const imported = await invoke<{ name: string; message: string }>('import_save_profile', {
-      dataDir: state.config.paths.dataDir,
+    const dataDir = state.config.paths.dataDir
+    const imported = await invoke<Imported>('import_save_profile', {
+      dataDir,
       path: chosen,
+      launch: state.config.launch,
     })
+    let text = t('{0} Click its card to play it.', imported.message)
+    const carried = imported.settingsProfile
+    if (carried) {
+      // Added beside the player's own settings profiles, never over one.
+      const link = freeSettingsName(carried.name)
+      state.config.profiles = { ...state.config.profiles, [link]: { launch: carried.launch, settings: carried.settings } }
+      await saveConfig(`Settings profile: ${link}`)
+      await invoke('set_save_profile_settings', { dataDir, name: imported.name, link })
+      refreshProfileControls()
+      text += ' ' + t('Its settings were added as the settings profile {0}.', link)
+    }
     await refreshSaveProfiles()
     profileManage = imported.name
     profileDeleteArmed = false
-    profileMessage = { text: t('{0} Click its card to play it.', imported.message), error: false }
+    profileMessage = { text, error: false }
   } catch (error) {
     profileMessage = { text: String(error), error: true }
   } finally {
@@ -532,8 +588,7 @@ async function commitProfileEdit(): Promise<void> {
       }
     } else {
       const copyFrom = profileEdit.mode === 'duplicate' ? target : null
-      await flushSettingWrites().catch(() => undefined)
-      name = await invoke<string>('create_save_profile', { dataDir, name: profileEdit.value, copyFrom, settingsFrom: active })
+      name = await invoke<string>('create_save_profile', { dataDir, name: profileEdit.value, copyFrom, optionsFrom: active })
       profileMessage = {
         text:
           copyFrom !== null
@@ -548,7 +603,8 @@ async function commitProfileEdit(): Promise<void> {
     profileEdit = null
     profileManage = name
     await refreshSaveProfiles()
-    await showActiveProfileSettings()
+    // A copy keeps its source's settings profile link.
+    if (name === activeSaveProfile()) await followSettingsLink(name)
   } catch (error) {
     if (profileEdit) profileEdit.error = String(error)
   } finally {
@@ -573,7 +629,7 @@ async function deleteManagedProfile(): Promise<void> {
       await saveConfig('Save profile: Default')
     }
     await refreshSaveProfiles()
-    if (wasActive) await showActiveProfileSettings()
+    if (wasActive) await followSettingsLink('')
   } catch (error) {
     profileMessage = { text: String(error), error: true }
   } finally {
@@ -695,6 +751,10 @@ function handleSaveProfileChange(target: HTMLElement): boolean {
     profileExportMods = target.checked
     return true
   }
+  if (target.dataset.saveProfileSettings !== undefined && target instanceof HTMLSelectElement) {
+    void linkSettingsProfile(target.value).catch(error => setNotice(error, true))
+    return true
+  }
   return false
 }
 
@@ -722,7 +782,6 @@ export {
   handleSaveProfileChange,
   handleSaveProfileClick,
   handleSaveProfileKey,
-  profileForLabel,
   saveProfileLabel,
   refreshSaveProfiles,
   renderSaveProfilesCard,

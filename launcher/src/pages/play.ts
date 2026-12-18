@@ -30,7 +30,7 @@ import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { renderFitHint } from '../vram-fit'
 import { firstRunSubtitle, renderFirstRunSetup, showFirstRun, updateFirstRunActions } from './first-run'
-import { profileForLabel, renderSaveProfilesCard } from './save-profiles'
+import { renderSaveProfilesCard } from './save-profiles'
 
 function resetLiveMetrics(kind: ProcessKind): void {
   state.telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
@@ -296,7 +296,7 @@ function renderPlay(): string {
 
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
-          <h2 class="section-title">${tx('Graphics')} <span class="save-profile-for" id="quick-settings-profile">${esc(profileForLabel())}</span></h2>
+          <h2 class="section-title">${tx('Graphics')}</h2>
           <span id="settings-sync-pill" class="sync-pill" role="status" hidden></span>
           <button type="button" class="link-btn" data-jump-settings="graphics">
             <span>${tx('All settings')}</span>${icons.arrowRight}

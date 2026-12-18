@@ -340,7 +340,7 @@ pub(super) fn build(
         );
     }
     let saved_settings = if paths.data_dir.is_absolute() {
-        settings::load(&paths.data_dir, launch.save_profile.trim()).unwrap_or_default()
+        settings::load(&paths.data_dir).unwrap_or_default()
     } else {
         Values::new()
     };
